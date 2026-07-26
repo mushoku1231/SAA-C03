@@ -24,10 +24,7 @@ import {
   Tag as TagIcon,
   User,
   LogOut,
-  UserCheck,
-  Users,
   Key,
-  ShieldCheck,
   Play,
   Pause,
   SkipForward,
@@ -1218,38 +1215,6 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className="flex-1 max-w-7xl w-full mx-auto p-4 md:p-6 space-y-6 pb-32 md:pb-8">
-        {/* Auth Toast Notification */}
-        {authNotification && (
-          <div className="bg-emerald-950/80 border border-emerald-500/50 text-emerald-200 px-4 py-3 rounded-xl flex items-center justify-between text-xs animate-fadeIn shadow-lg shadow-emerald-950/50">
-            <div className="flex items-center gap-2 font-medium">
-              <UserCheck className="w-4 h-4 text-emerald-400" />
-              <span>{authNotification}</span>
-            </div>
-            <span className="text-[10px] font-mono bg-emerald-900/60 px-2 py-0.5 rounded text-emerald-300">
-              `users/{currentUser.uid}` データ分離アクティブ
-            </span>
-          </div>
-        )}
-
-        {/* Step 1: User Auth Isolation Status Banner */}
-        <div className="bg-slate-900/90 border border-blue-900/50 rounded-2xl p-3 px-4 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div className="flex items-center gap-2.5">
-            <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
-            <div className="text-slate-300">
-              <span className="font-bold text-white">A1 認証状態 (Firebase Auth): </span>
-              <span className="text-blue-300 font-mono">{currentUser.displayName}</span>
-              <span className="text-slate-500 mx-1 text-[11px]">({currentUser.email})</span>
-              <span className="text-xs bg-slate-800 text-emerald-400 px-2 py-0.5 rounded font-mono border border-slate-700 ml-1">
-                uid: {currentUser.uid}
-              </span>
-            </div>
-          </div>
-          <div className="text-[11px] text-slate-400 flex items-center gap-2">
-            <Users className="w-3.5 h-3.5 text-blue-400" />
-            <span>データ完全隔離: <code className="text-amber-300 font-mono">users/{currentUser.uid}/knowledge</code></span>
-          </div>
-        </div>
-
         {/* 2-Main Mode Navigation Tabs */}
         <ModeTabs
           mainMode={mainMode}

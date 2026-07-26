@@ -47,12 +47,12 @@ export function TimerBar({
       <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-indigo-900/40">
         <div className="flex items-center gap-3">
           <div className="bg-indigo-600/30 border border-indigo-500/50 p-2 rounded-xl text-indigo-300 flex items-center justify-center shrink-0">
-            <Clock className="w-5 h-5 animate-pulse text-indigo-400" />
+            <Clock className="w-5 h-5 text-indigo-400" />
           </div>
           <div>
             <div className="flex items-center gap-2 flex-wrap">
               <span className="text-xs font-bold uppercase tracking-wider text-indigo-400">
-                15分高速学習サイクルタイマー
+                今日の学習
               </span>
               <span className="bg-indigo-500/20 text-indigo-300 text-[10px] font-mono px-2 py-0.5 rounded-full border border-indigo-500/30 font-semibold">
                 セッション {activeSessionId}
@@ -99,10 +99,10 @@ export function TimerBar({
                 sObj ? sObj.tag : "T01"
               );
             }}
-            className="flex items-center gap-1.5 bg-amber-950/90 hover:bg-amber-900 text-amber-300 border border-amber-700/80 px-2.5 py-1.5 rounded-lg text-xs font-bold transition shadow-sm min-h-[36px]"
+            className="flex items-center gap-1.5 bg-transparent hover:bg-amber-950/40 text-amber-300 border border-amber-700/80 px-2.5 py-1.5 rounded-lg text-xs font-bold transition min-h-[36px]"
           >
             <Lightbulb className="w-3.5 h-3.5 text-amber-400" />
-            <span>💡 AI直感解説資料</span>
+            <span>解説を見る</span>
           </button>
 
           <button
@@ -111,10 +111,10 @@ export function TimerBar({
                 handleOpenProblemForSession(activeSessionId);
               }
             }}
-            className="flex items-center gap-1.5 bg-blue-950/90 hover:bg-blue-900 text-blue-300 border border-blue-700/80 px-2.5 py-1.5 rounded-lg text-xs font-bold transition shadow-sm min-h-[36px]"
+            className="flex items-center gap-1.5 bg-transparent hover:bg-blue-950/40 text-blue-300 border border-blue-700/80 px-2.5 py-1.5 rounded-lg text-xs font-bold transition min-h-[36px]"
           >
             <HelpCircle className="w-3.5 h-3.5 text-blue-400" />
-            <span>📝 AI問題演習 (3問)</span>
+            <span>問題を解く</span>
           </button>
         </div>
       </div>
@@ -126,7 +126,7 @@ export function TimerBar({
           onClick={() => switchPhase("3min_review")}
           className={`text-left p-3 rounded-xl border transition relative overflow-hidden min-h-[52px] ${
             timerPhase === "3min_review"
-              ? "bg-indigo-900/40 border-indigo-500 shadow-md ring-2 ring-indigo-400/40"
+              ? "bg-indigo-900/40 border-indigo-500 shadow-md"
               : "bg-slate-800/40 border-slate-800 opacity-70 hover:opacity-100"
           }`}
         >
@@ -149,7 +149,7 @@ export function TimerBar({
           onClick={() => switchPhase("7min_study")}
           className={`text-left p-3 rounded-xl border transition relative overflow-hidden min-h-[52px] ${
             timerPhase === "7min_study"
-              ? "bg-blue-900/40 border-blue-500 shadow-md ring-2 ring-blue-400/40"
+              ? "bg-blue-900/40 border-blue-500 shadow-md"
               : "bg-slate-800/40 border-slate-800 opacity-70 hover:opacity-100"
           }`}
         >
@@ -172,7 +172,7 @@ export function TimerBar({
           onClick={() => switchPhase("5min_check")}
           className={`text-left p-3 rounded-xl border transition relative overflow-hidden min-h-[52px] ${
             timerPhase === "5min_check"
-              ? "bg-amber-900/40 border-amber-500 shadow-md ring-2 ring-amber-400/40"
+              ? "bg-amber-900/40 border-amber-500 shadow-md"
               : "bg-slate-800/40 border-slate-800 opacity-70 hover:opacity-100"
           }`}
         >
@@ -243,7 +243,7 @@ export function TimerBar({
               className={`p-2 rounded-lg border text-xs font-bold transition flex items-center gap-1 min-h-[38px] ${
                 notificationPermission === "granted"
                   ? "bg-slate-800 border-emerald-500 text-emerald-300"
-                  : "bg-amber-950/80 border-amber-700 text-amber-300 animate-pulse"
+                  : "bg-amber-950/80 border-amber-700 text-amber-300"
               }`}
             >
               {notificationPermission === "granted" ? (
@@ -260,7 +260,7 @@ export function TimerBar({
 
         <button
           onClick={() => setShowProgressSaveModal(true)}
-          className="w-full sm:w-auto flex items-center justify-center gap-2 bg-indigo-600 hover:bg-indigo-500 text-white px-4 py-2 rounded-lg font-bold text-xs transition shadow-md shadow-indigo-900/40 min-h-[38px]"
+          className="w-full sm:w-auto flex items-center justify-center gap-2 bg-transparent hover:bg-indigo-950/40 text-indigo-300 border border-indigo-600/60 px-4 py-2 rounded-lg font-bold text-xs transition min-h-[38px]"
         >
           <Save className="w-4 h-4" />
           <span>進捗を保存</span>
