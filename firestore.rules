@@ -1,0 +1,26 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // デフォルト拒否 (Global Safety Net)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ユーザー毎のナレッジコレクション
+    match /users/{uid}/knowledge/{docId} {
+      // 閲覧・削除は本人認証済みユーザーのみ
+      allow read, delete: if request.auth != null && request.auth.uid == uid;
+
+      // 作成・更新: クライアントからの直接書き込みでは embedding フィールドを含めることを禁止 (Functions経由で書き込む)
+      allow create, update: if request.auth != null 
+        && request.auth.uid == uid 
+        && !('embedding' in request.resource.data);
+
+      // 履歴サブコレクション
+      match /history/{version} {
+        allow read, write: if request.auth != null && request.auth.uid == uid;
+      }
+    }
+  }
+}
