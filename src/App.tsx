@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
@@ -319,6 +319,9 @@ export default function App() {
   const [timerRunning, setTimerRunning] = useState<boolean>(false);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
   const [floatingTimerMinimized, setFloatingTimerMinimized] = useState<boolean>(false);
+  const [timerBarInView, setTimerBarInView] = useState<boolean>(true);
+  const timerBarRef = useRef<HTMLDivElement>(null);
+  const [showCurriculum, setShowCurriculum] = useState<boolean>(false);
   const [notificationPermission, setNotificationPermission] = useState<string>(
     typeof Notification !== "undefined" ? Notification.permission : "default"
   );
@@ -770,6 +773,20 @@ export default function App() {
     fetchUserProgress();
     fetchDailyQueue(targetPace);
   }, [currentUser.uid, targetPace]);
+
+  // Track whether the main TimerBar card is scrolled into view, so the
+  // FloatingTimer only appears once it would otherwise be off-screen.
+  useEffect(() => {
+    if (mainMode !== "study") return;
+    const el = timerBarRef.current;
+    if (!el) return;
+    const observer = new IntersectionObserver(
+      ([entry]) => setTimerBarInView(entry.isIntersecting),
+      { threshold: 0 }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [mainMode]);
 
   // Timer Tick Effect (A3)
   useEffect(() => {
@@ -1243,25 +1260,27 @@ export default function App() {
         {mainMode === "study" && (
           <div className="space-y-6 animate-fadeIn">
             {/* Step 2: A3 15-Minute Cycle Timer Bar & A2 Progress Persistence */}
-            <TimerBar
-              activeSessionId={activeSessionId}
-              sessionProgressMap={sessionProgressMap}
-              handleSelectSession={handleSelectSession}
-              handleFetchSessionGuide={handleFetchSessionGuide}
-              handleOpenProblemForSession={handleOpenProblemForSession}
-              timerPhase={timerPhase}
-              switchPhase={switchPhase}
-              secondsLeft={secondsLeft}
-              timerRunning={timerRunning}
-              setTimerRunning={setTimerRunning}
-              handlePhaseAutoSwitch={handlePhaseAutoSwitch}
-              soundEnabled={soundEnabled}
-              setSoundEnabled={setSoundEnabled}
-              notificationPermission={notificationPermission}
-              requestNotificationPermission={requestNotificationPermission}
-              setShowProgressSaveModal={setShowProgressSaveModal}
-              uid={currentUser.uid}
-            />
+            <div ref={timerBarRef}>
+              <TimerBar
+                activeSessionId={activeSessionId}
+                sessionProgressMap={sessionProgressMap}
+                handleSelectSession={handleSelectSession}
+                handleFetchSessionGuide={handleFetchSessionGuide}
+                handleOpenProblemForSession={handleOpenProblemForSession}
+                timerPhase={timerPhase}
+                switchPhase={switchPhase}
+                secondsLeft={secondsLeft}
+                timerRunning={timerRunning}
+                setTimerRunning={setTimerRunning}
+                handlePhaseAutoSwitch={handlePhaseAutoSwitch}
+                soundEnabled={soundEnabled}
+                setSoundEnabled={setSoundEnabled}
+                notificationPermission={notificationPermission}
+                requestNotificationPermission={requestNotificationPermission}
+                setShowProgressSaveModal={setShowProgressSaveModal}
+                uid={currentUser.uid}
+              />
+            </div>
 
             {/* Step 3: A4 今日のキュー自動生成 (ペース調整機能付) & A5 継続支援 (ストリーク & GitHub草風ヒートマップ) */}
             <DailyQueueSection
@@ -1278,25 +1297,44 @@ export default function App() {
             />
 
             {/* Step 4: B群 カリキュラム(B1), 15分サイクル(B2), 中間テスト5回(B3), 1日タイムライン(B4) */}
-            <CurriculumSection
-              ALL_250_SESSIONS={ALL_250_SESSIONS}
-              selectedDomainFilter={selectedDomainFilter}
-              setSelectedDomainFilter={setSelectedDomainFilter}
-              selectedWeekFilter={selectedWeekFilter}
-              setSelectedWeekFilter={setSelectedWeekFilter}
-              selectedTagFilter={selectedTagFilter}
-              setSelectedTagFilter={setSelectedTagFilter}
-              searchQuery250={searchQuery250}
-              setSearchQuery250={setSearchQuery250}
-              expandedWeeks={expandedWeeks}
-              setExpandedWeeks={setExpandedWeeks}
-              sessionProgressMap={sessionProgressMap}
-              activeSessionId={activeSessionId}
-              handleFetchSessionGuide={handleFetchSessionGuide}
-              handleSelectSession={handleSelectSession}
-              handleStartMilestoneTest={handleStartMilestoneTest}
-              handleOpenProblemForSession={handleOpenProblemForSession}
-            />
+            <button
+              type="button"
+              onClick={() => setShowCurriculum((v) => !v)}
+              className="w-full flex items-center justify-between gap-2 bg-slate-900/90 border border-slate-800 hover:border-slate-700 rounded-2xl p-3.5 sm:p-4 text-left transition"
+            >
+              <div className="flex items-center gap-2.5">
+                <Layers className="w-4 h-4 text-blue-400 shrink-0" />
+                <span className="text-sm font-bold text-white">カリキュラムを見る</span>
+                <span className="text-[11px] text-slate-400">250セッション一覧・中間テスト・1日モデル</span>
+              </div>
+              {showCurriculum ? (
+                <ChevronUp className="w-4 h-4 text-slate-400 shrink-0" />
+              ) : (
+                <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
+              )}
+            </button>
+
+            {showCurriculum && (
+              <CurriculumSection
+                ALL_250_SESSIONS={ALL_250_SESSIONS}
+                selectedDomainFilter={selectedDomainFilter}
+                setSelectedDomainFilter={setSelectedDomainFilter}
+                selectedWeekFilter={selectedWeekFilter}
+                setSelectedWeekFilter={setSelectedWeekFilter}
+                selectedTagFilter={selectedTagFilter}
+                setSelectedTagFilter={setSelectedTagFilter}
+                searchQuery250={searchQuery250}
+                setSearchQuery250={setSearchQuery250}
+                expandedWeeks={expandedWeeks}
+                setExpandedWeeks={setExpandedWeeks}
+                sessionProgressMap={sessionProgressMap}
+                activeSessionId={activeSessionId}
+                handleFetchSessionGuide={handleFetchSessionGuide}
+                handleSelectSession={handleSelectSession}
+                handleStartMilestoneTest={handleStartMilestoneTest}
+                handleOpenProblemForSession={handleOpenProblemForSession}
+              />
+            )}
           </div>
         )}
 
@@ -2612,19 +2650,21 @@ export default function App() {
           onRefreshKnowledge={fetchKnowledge}
         />
 
-        {/* Floating Mini Timer Component (画面追従フローティングタイマー) */}
-        <FloatingTimer
-          secondsLeft={secondsLeft}
-          timerRunning={timerRunning}
-          timerPhase={timerPhase}
-          activeSessionId={activeSessionId}
-          soundEnabled={soundEnabled}
-          setSoundEnabled={setSoundEnabled}
-          floatingTimerMinimized={floatingTimerMinimized}
-          setFloatingTimerMinimized={setFloatingTimerMinimized}
-          setTimerRunning={setTimerRunning}
-          handlePhaseAutoSwitch={handlePhaseAutoSwitch}
-        />
+        {/* Floating Mini Timer Component (TimerBar本体がスクロールで見えなくなった時だけ表示) */}
+        {(mainMode !== "study" || !timerBarInView) && (
+          <FloatingTimer
+            secondsLeft={secondsLeft}
+            timerRunning={timerRunning}
+            timerPhase={timerPhase}
+            activeSessionId={activeSessionId}
+            soundEnabled={soundEnabled}
+            setSoundEnabled={setSoundEnabled}
+            floatingTimerMinimized={floatingTimerMinimized}
+            setFloatingTimerMinimized={setFloatingTimerMinimized}
+            setTimerRunning={setTimerRunning}
+            handlePhaseAutoSwitch={handlePhaseAutoSwitch}
+          />
+        )}
       </main>
 
       {/* AI Settings Modal */}
