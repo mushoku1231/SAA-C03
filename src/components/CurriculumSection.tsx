@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState } from "react";
 import {
   Layers,
   BarChart3,
@@ -6,15 +6,15 @@ import {
   ChevronDown,
   ChevronRight,
   CheckCircle2,
-  Lightbulb,
   Play,
   Award,
   Sparkles,
   Clock,
-  HelpCircle,
+  MoreHorizontal,
 } from "lucide-react";
 import { SessionMeta } from "../data/curriculumData";
 import { SAA_TAGS, DOMAIN_INFO, UserProgress } from "../types";
+import { SessionActionDialog } from "./SessionActionDialog";
 
 interface CurriculumSectionProps {
   ALL_250_SESSIONS: SessionMeta[];
@@ -55,6 +55,8 @@ export const CurriculumSection: React.FC<CurriculumSectionProps> = ({
   handleStartMilestoneTest,
   handleOpenProblemForSession,
 }) => {
+  const [actionDialogSession, setActionDialogSession] = useState<SessionMeta | null>(null);
+
   return (
     <div className="space-y-6">
       {/* Section Header */}
@@ -274,34 +276,20 @@ export const CurriculumSection: React.FC<CurriculumSectionProps> = ({
                               <div className="flex items-center gap-1.5">
                                 <button
                                   type="button"
-                                  onClick={() => handleFetchSessionGuide(s.id, s.theme, s.domain, s.tag)}
-                                  className="bg-amber-950/80 hover:bg-amber-900 text-amber-300 px-2 py-1 rounded text-[10px] font-bold transition border border-amber-800/80 flex items-center gap-1 touch-manipulation min-h-[32px] active:scale-95"
-                                  title="AI直感解説を見る"
-                                >
-                                  <Lightbulb className="w-2.5 h-2.5 text-amber-400" />
-                                  <span>解説</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    if (handleOpenProblemForSession) {
-                                      handleOpenProblemForSession(s.id);
-                                    }
-                                  }}
-                                  className="bg-blue-950/80 hover:bg-blue-900 text-blue-300 px-2 py-1 rounded text-[10px] font-bold transition border border-blue-800/80 flex items-center gap-1 touch-manipulation min-h-[32px] active:scale-95"
-                                  title="問題演習を開く"
-                                >
-                                  <HelpCircle className="w-2.5 h-2.5 text-blue-400" />
-                                  <span>問題</span>
-                                </button>
-                                <button
-                                  type="button"
                                   onClick={() => handleSelectSession(s.id)}
-                                  className="bg-slate-800 hover:bg-indigo-600 text-slate-200 hover:text-white px-2 py-1 rounded text-[10px] font-bold transition border border-slate-700 flex items-center gap-1 touch-manipulation min-h-[32px] active:scale-95"
+                                  className="bg-indigo-600 hover:bg-indigo-500 text-white px-2 py-1 rounded text-[10px] font-bold transition flex items-center gap-1 touch-manipulation min-h-[32px] active:scale-95"
                                   title="タイマー対象セッションにセット"
                                 >
                                   <Play className="w-2.5 h-2.5 fill-current" />
                                   <span>選択</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setActionDialogSession(s)}
+                                  className="bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 p-1 rounded transition flex items-center justify-center touch-manipulation min-h-[32px] min-w-[32px] active:scale-95"
+                                  title="解説・問題を選ぶ"
+                                >
+                                  <MoreHorizontal className="w-2.5 h-2.5" />
                                 </button>
                               </div>
                             </div>
@@ -434,6 +422,22 @@ export const CurriculumSection: React.FC<CurriculumSectionProps> = ({
           </div>
         </div>
       </div>
+
+      {actionDialogSession && (
+        <SessionActionDialog
+          sessionId={actionDialogSession.id}
+          theme={actionDialogSession.theme}
+          onClose={() => setActionDialogSession(null)}
+          onSelectGuide={() =>
+            handleFetchSessionGuide(actionDialogSession.id, actionDialogSession.theme, actionDialogSession.domain, actionDialogSession.tag)
+          }
+          onSelectQuiz={() => {
+            if (handleOpenProblemForSession) {
+              handleOpenProblemForSession(actionDialogSession.id);
+            }
+          }}
+        />
+      )}
     </div>
   );
 };

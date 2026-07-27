@@ -1,6 +1,7 @@
-import React from "react";
-import { RotateCw, Zap, RefreshCw, CheckCircle2, Lightbulb, Play, Flame, Calendar, HelpCircle } from "lucide-react";
+import React, { useState } from "react";
+import { RotateCw, Zap, RefreshCw, CheckCircle2, Play, Flame, Calendar, MoreHorizontal } from "lucide-react";
 import { DailyQueueData, StudyLog } from "../types";
+import { SessionActionDialog } from "./SessionActionDialog";
 
 interface DailyQueueSectionProps {
   dailyQueueData: DailyQueueData | null;
@@ -27,6 +28,8 @@ export const DailyQueueSection: React.FC<DailyQueueSectionProps> = ({
   handleSelectSession,
   handleOpenProblemForSession,
 }) => {
+  const [actionDialogItem, setActionDialogItem] = useState<{ sessionId: string; theme: string; domain: string; tag: string } | null>(null);
+
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
       {/* A4: 今日のキュー自動生成 (7 cols) */}
@@ -182,31 +185,7 @@ export const DailyQueueSection: React.FC<DailyQueueSectionProps> = ({
                 </div>
 
                 {/* Action Buttons - Easy Touch Target */}
-                <div className="flex flex-wrap items-center gap-1.5 shrink-0 pt-1 sm:pt-0 border-t sm:border-0 border-slate-800/60 justify-end">
-                  <button
-                    type="button"
-                    onClick={() => handleFetchSessionGuide(item.sessionId, item.theme, item.domain, item.tag)}
-                    className="flex-1 sm:flex-none flex items-center justify-center gap-1 bg-amber-950/90 hover:bg-amber-900 text-amber-300 border border-amber-800 px-2.5 py-1.5 rounded-xl text-xs font-bold transition touch-manipulation min-h-[36px] active:scale-95"
-                    title="AI直感解説（図解・語呂合わせ・比較表）を表示"
-                  >
-                    <Lightbulb className="w-3.5 h-3.5 text-amber-400" />
-                    <span>💡 AI解説</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (handleOpenProblemForSession) {
-                        handleOpenProblemForSession(item.sessionId);
-                      }
-                    }}
-                    className="flex-1 sm:flex-none flex items-center justify-center gap-1 bg-blue-950/90 hover:bg-blue-900 text-blue-300 border border-blue-800 px-2.5 py-1.5 rounded-xl text-xs font-bold transition touch-manipulation min-h-[36px] active:scale-95"
-                    title="このセッションの問題演習を開く"
-                  >
-                    <HelpCircle className="w-3.5 h-3.5 text-blue-400" />
-                    <span>📝 問題</span>
-                  </button>
-
+                <div className="flex items-center gap-1.5 shrink-0 pt-1 sm:pt-0 border-t sm:border-0 border-slate-800/60 justify-end">
                   <button
                     type="button"
                     onClick={() => handleSelectSession(item.sessionId)}
@@ -218,7 +197,16 @@ export const DailyQueueSection: React.FC<DailyQueueSectionProps> = ({
                     title="タイマー対象セッションにセット"
                   >
                     <Play className="w-3.5 h-3.5 fill-current" />
-                    <span>{isCompleted ? "再学習" : "▶ 選択"}</span>
+                    <span>{isCompleted ? "再学習" : "選択"}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setActionDialogItem({ sessionId: item.sessionId, theme: item.theme, domain: item.domain, tag: item.tag })}
+                    className="flex items-center justify-center bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 p-2 rounded-xl transition touch-manipulation min-h-[36px] min-w-[36px] active:scale-95"
+                    title="解説・問題を選ぶ"
+                  >
+                    <MoreHorizontal className="w-3.5 h-3.5" />
                   </button>
                 </div>
               </div>
@@ -310,6 +298,22 @@ export const DailyQueueSection: React.FC<DailyQueueSectionProps> = ({
           </div>
         </div>
       </div>
+
+      {actionDialogItem && (
+        <SessionActionDialog
+          sessionId={actionDialogItem.sessionId}
+          theme={actionDialogItem.theme}
+          onClose={() => setActionDialogItem(null)}
+          onSelectGuide={() =>
+            handleFetchSessionGuide(actionDialogItem.sessionId, actionDialogItem.theme, actionDialogItem.domain, actionDialogItem.tag)
+          }
+          onSelectQuiz={() => {
+            if (handleOpenProblemForSession) {
+              handleOpenProblemForSession(actionDialogItem.sessionId);
+            }
+          }}
+        />
+      )}
     </div>
   );
 };

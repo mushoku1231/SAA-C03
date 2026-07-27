@@ -870,6 +870,7 @@ export default function App() {
     setSecondsLeft(180);
     setTimerRunning(false); // タイマー自動起動しないように変更
     setGenSourceSession(sid);
+    timerBarRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
 
   // Start 7-Min Input Study Timer without closing modal
