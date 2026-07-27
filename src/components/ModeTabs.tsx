@@ -1,11 +1,12 @@
 import React from "react";
-import { Clock, Brain, Search, PlusCircle, Zap, BarChart3, ChevronRight } from "lucide-react";
+import { Clock, Brain, Search, PlusCircle, Zap, BarChart3, Calendar, ChevronRight } from "lucide-react";
+import { ManageTab } from "../types";
 
 interface ModeTabsProps {
   mainMode: "study" | "manage";
   setMainMode: (mode: "study" | "manage") => void;
-  activeTab: "explorer" | "generate" | "solve" | "dedup" | "analytics";
-  setActiveTab: (tab: "explorer" | "generate" | "solve" | "dedup" | "analytics") => void;
+  activeTab: ManageTab;
+  setActiveTab: (tab: ManageTab) => void;
 }
 
 export function ModeTabs({
@@ -80,13 +81,14 @@ export function ModeTabs({
             { id: "solve", label: "問題を解く", icon: Brain },
             ...(import.meta.env.DEV ? [{ id: "dedup", label: "重複検知シミュレータ", icon: Zap }] : []),
             { id: "analytics", label: "苦手を見る", icon: BarChart3 },
+            { id: "curriculum", label: "計画を立てる", icon: Calendar },
           ].map((tab) => {
             const IconComp = tab.icon;
             const isActive = activeTab === tab.id;
             return (
               <button
                 key={tab.id}
-                onClick={() => setActiveTab(tab.id as any)}
+                onClick={() => setActiveTab(tab.id as ManageTab)}
                 className={`px-3 py-2 rounded-xl font-bold flex items-center gap-1.5 transition min-h-[40px] text-xs ${
                   isActive
                     ? "bg-purple-600 text-white shadow-md shadow-purple-900/40"

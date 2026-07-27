@@ -57,7 +57,7 @@ import {
   X,
   Shuffle
 } from "lucide-react";
-import { KnowledgeItem, SAA_TAGS, DOMAIN_INFO, UserProgress, StudyLog, DailyQueueData, SessionQueueItem, SessionGuide } from "./types";
+import { KnowledgeItem, SAA_TAGS, DOMAIN_INFO, UserProgress, StudyLog, DailyQueueData, SessionQueueItem, SessionGuide, ManageTab } from "./types";
 import { ALL_250_SESSIONS, SessionMeta } from "./data/curriculumData";
 import { MarkdownContent } from "./components/MarkdownContent";
 import { Header } from "./components/Header";
@@ -108,7 +108,7 @@ export default function App() {
   const getInitialMainMode = (): "study" | "manage" => {
     try {
       const hash = typeof window !== "undefined" ? window.location.hash.toLowerCase() : "";
-      if (hash.includes("manage") || hash.includes("explorer") || hash.includes("generate") || hash.includes("solve") || hash.includes("dedup") || hash.includes("analytics")) {
+      if (hash.includes("manage") || hash.includes("explorer") || hash.includes("generate") || hash.includes("solve") || hash.includes("dedup") || hash.includes("analytics") || hash.includes("curriculum")) {
         return "manage";
       }
       if (hash.includes("study")) {
@@ -122,18 +122,19 @@ export default function App() {
     return "study";
   };
 
-  const getInitialActiveTab = (): "explorer" | "generate" | "solve" | "dedup" | "analytics" => {
+  const getInitialActiveTab = (): ManageTab => {
     try {
       const hash = typeof window !== "undefined" ? window.location.hash.toLowerCase() : "";
       if (hash.includes("generate")) return "generate";
       if (hash.includes("solve")) return "solve";
       if (hash.includes("dedup")) return "dedup";
       if (hash.includes("analytics")) return "analytics";
+      if (hash.includes("curriculum")) return "curriculum";
       if (hash.includes("explorer")) return "explorer";
 
       const saved = localStorage.getItem("saa_app_active_tab");
-      if (saved && ["explorer", "generate", "solve", "dedup", "analytics"].includes(saved)) {
-        return saved as any;
+      if (saved && ["explorer", "generate", "solve", "dedup", "analytics", "curriculum"].includes(saved)) {
+        return saved as ManageTab;
       }
     } catch (_) {}
     return "explorer";
@@ -142,7 +143,7 @@ export default function App() {
   // Main Layout Mode: "study" (本日の15分学習) vs "manage" (ナレッジ・AI問題管理)
   const [mainMode, setMainMode] = useState<"study" | "manage">(getInitialMainMode);
 
-  const [activeTab, setActiveTab] = useState<"explorer" | "generate" | "solve" | "dedup" | "analytics">(getInitialActiveTab);
+  const [activeTab, setActiveTab] = useState<ManageTab>(getInitialActiveTab);
 
   // Sync mainMode & activeTab to localStorage & URL hash for persistence across reloads
   useEffect(() => {
@@ -159,12 +160,13 @@ export default function App() {
   useEffect(() => {
     const handleHashChange = () => {
       const hash = window.location.hash.toLowerCase();
-      if (hash.includes("manage") || hash.includes("explorer") || hash.includes("generate") || hash.includes("solve") || hash.includes("dedup") || hash.includes("analytics")) {
+      if (hash.includes("manage") || hash.includes("explorer") || hash.includes("generate") || hash.includes("solve") || hash.includes("dedup") || hash.includes("analytics") || hash.includes("curriculum")) {
         setMainMode("manage");
         if (hash.includes("generate")) setActiveTab("generate");
         else if (hash.includes("solve")) setActiveTab("solve");
         else if (hash.includes("dedup")) setActiveTab("dedup");
         else if (hash.includes("analytics")) setActiveTab("analytics");
+        else if (hash.includes("curriculum")) setActiveTab("curriculum");
         else if (hash.includes("explorer")) setActiveTab("explorer");
       } else if (hash.includes("study")) {
         setMainMode("study");
@@ -321,7 +323,7 @@ export default function App() {
   const [floatingTimerMinimized, setFloatingTimerMinimized] = useState<boolean>(false);
   const [timerBarInView, setTimerBarInView] = useState<boolean>(true);
   const timerBarRef = useRef<HTMLDivElement>(null);
-  const [showCurriculum, setShowCurriculum] = useState<boolean>(false);
+  const pendingScrollToTimerRef = useRef(false);
   const [notificationPermission, setNotificationPermission] = useState<string>(
     typeof Notification !== "undefined" ? Notification.permission : "default"
   );
@@ -788,6 +790,16 @@ export default function App() {
     return () => observer.disconnect();
   }, [mainMode]);
 
+  // Scroll to TimerBar once studyモードへの切り替えが反映された後 (handleSelectSession用)
+  useEffect(() => {
+    if (mainMode === "study" && pendingScrollToTimerRef.current) {
+      pendingScrollToTimerRef.current = false;
+      requestAnimationFrame(() => {
+        timerBarRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    }
+  }, [mainMode]);
+
   // Timer Tick Effect (A3)
   useEffect(() => {
     let interval: any = null;
@@ -870,7 +882,13 @@ export default function App() {
     setSecondsLeft(180);
     setTimerRunning(false); // タイマー自動起動しないように変更
     setGenSourceSession(sid);
-    timerBarRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    if (mainMode !== "study") {
+      // TimerBarはstudyモードでしかDOMに存在しないため、切り替え後にスクロールする
+      pendingScrollToTimerRef.current = true;
+      setMainMode("study");
+    } else {
+      timerBarRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
   };
 
   // Start 7-Min Input Study Timer without closing modal
@@ -1296,46 +1314,6 @@ export default function App() {
               handleSelectSession={handleSelectSession}
               handleOpenProblemForSession={handleOpenProblemForSession}
             />
-
-            {/* Step 4: B群 カリキュラム(B1), 15分サイクル(B2), 中間テスト5回(B3), 1日タイムライン(B4) */}
-            <button
-              type="button"
-              onClick={() => setShowCurriculum((v) => !v)}
-              className="w-full flex items-center justify-between gap-2 bg-slate-900/90 border border-slate-800 hover:border-slate-700 rounded-2xl p-3.5 sm:p-4 text-left transition"
-            >
-              <div className="flex items-center gap-2.5">
-                <Layers className="w-4 h-4 text-blue-400 shrink-0" />
-                <span className="text-sm font-bold text-white">カリキュラムを見る</span>
-                <span className="text-[11px] text-slate-400">250セッション一覧・中間テスト・1日モデル</span>
-              </div>
-              {showCurriculum ? (
-                <ChevronUp className="w-4 h-4 text-slate-400 shrink-0" />
-              ) : (
-                <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
-              )}
-            </button>
-
-            {showCurriculum && (
-              <CurriculumSection
-                ALL_250_SESSIONS={ALL_250_SESSIONS}
-                selectedDomainFilter={selectedDomainFilter}
-                setSelectedDomainFilter={setSelectedDomainFilter}
-                selectedWeekFilter={selectedWeekFilter}
-                setSelectedWeekFilter={setSelectedWeekFilter}
-                selectedTagFilter={selectedTagFilter}
-                setSelectedTagFilter={setSelectedTagFilter}
-                searchQuery250={searchQuery250}
-                setSearchQuery250={setSearchQuery250}
-                expandedWeeks={expandedWeeks}
-                setExpandedWeeks={setExpandedWeeks}
-                sessionProgressMap={sessionProgressMap}
-                activeSessionId={activeSessionId}
-                handleFetchSessionGuide={handleFetchSessionGuide}
-                handleSelectSession={handleSelectSession}
-                handleStartMilestoneTest={handleStartMilestoneTest}
-                handleOpenProblemForSession={handleOpenProblemForSession}
-              />
-            )}
           </div>
         )}
 
@@ -2594,6 +2572,29 @@ export default function App() {
               })}
             </div>
           </div>
+        )}
+
+        {/* TAB 6: CURRICULUM PLANNING (B群 カリキュラム(B1), 中間テスト5回(B3), 1日タイムライン(B4)) */}
+        {mainMode === "manage" && activeTab === "curriculum" && (
+          <CurriculumSection
+            ALL_250_SESSIONS={ALL_250_SESSIONS}
+            selectedDomainFilter={selectedDomainFilter}
+            setSelectedDomainFilter={setSelectedDomainFilter}
+            selectedWeekFilter={selectedWeekFilter}
+            setSelectedWeekFilter={setSelectedWeekFilter}
+            selectedTagFilter={selectedTagFilter}
+            setSelectedTagFilter={setSelectedTagFilter}
+            searchQuery250={searchQuery250}
+            setSearchQuery250={setSearchQuery250}
+            expandedWeeks={expandedWeeks}
+            setExpandedWeeks={setExpandedWeeks}
+            sessionProgressMap={sessionProgressMap}
+            activeSessionId={activeSessionId}
+            handleFetchSessionGuide={handleFetchSessionGuide}
+            handleSelectSession={handleSelectSession}
+            handleStartMilestoneTest={handleStartMilestoneTest}
+            handleOpenProblemForSession={handleOpenProblemForSession}
+          />
         )}
         {/* SESSION GUIDE MODAL (直感理解・構成図説・暗記のコツ解説資料) */}
         <SessionGuideModal

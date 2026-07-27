@@ -1,3 +1,5 @@
+export type ManageTab = "explorer" | "generate" | "solve" | "dedup" | "analytics" | "curriculum";
+
 export interface KnowledgeItem {
   id: string;
   uid: string;
