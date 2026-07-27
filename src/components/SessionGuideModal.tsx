@@ -1,5 +1,5 @@
 import React from "react";
-import { BookOpen, Sparkles, RefreshCw, Zap, Lightbulb, Layers, SlidersHorizontal, AlertTriangle, CheckCircle2, Play, BookmarkCheck, Clock, Trash2 } from "lucide-react";
+import { BookOpen, Sparkles, RefreshCw, Zap, Lightbulb, Layers, SlidersHorizontal, AlertTriangle, CheckCircle2, Play, BookmarkCheck, Clock, Trash2, ArrowRight } from "lucide-react";
 import { SessionGuide } from "../types";
 
 interface SessionGuideModalProps {
@@ -14,6 +14,8 @@ interface SessionGuideModalProps {
   timerRunning?: boolean;
   secondsLeft?: number;
   onStart7MinTimer?: (sessionId: string) => void;
+  // 15分サイクルの学習フェーズ中のみ渡される: 押すとチェックフェーズ(クイズ)へ進む
+  onAdvanceToNextPhase?: () => void;
 }
 
 export function SessionGuideModal({
@@ -28,6 +30,7 @@ export function SessionGuideModal({
   timerRunning,
   secondsLeft,
   onStart7MinTimer,
+  onAdvanceToNextPhase,
 }: SessionGuideModalProps) {
   if (!showGuideModal) return null;
 
@@ -229,31 +232,44 @@ export function SessionGuideModal({
         {/* Modal Footer */}
         <div className="flex flex-col sm:flex-row justify-between items-center gap-2 border-t border-slate-800 pt-4">
           <div className="flex flex-col sm:flex-row items-center gap-2 w-full sm:w-auto">
-            <button
-              type="button"
-              onClick={() => {
-                if (onStart7MinTimer) {
-                  onStart7MinTimer(targetSid);
-                }
-              }}
-              className="w-full sm:w-auto flex items-center justify-center gap-2 bg-indigo-600 hover:bg-indigo-500 text-white px-4 py-2.5 rounded-xl text-xs font-bold transition shadow-lg min-h-[42px] active:scale-95"
-              title="7分間のインプットタイマーをスタート（解説モーダルを開いたまま学習を継続）"
-            >
-              <Clock className="w-4 h-4 text-amber-300 animate-pulse" />
-              <span>⚡ 7分タイマー開始（解説を開いたまま学習）</span>
-            </button>
+            {onAdvanceToNextPhase ? (
+              <button
+                type="button"
+                onClick={onAdvanceToNextPhase}
+                className="w-full sm:w-auto flex items-center justify-center gap-2 bg-indigo-600 hover:bg-indigo-500 text-white px-4 py-2.5 rounded-xl text-xs font-bold transition shadow-lg min-h-[42px] active:scale-95"
+              >
+                <ArrowRight className="w-4 h-4" />
+                <span>次へ進む（チェックフェーズへ）</span>
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (onStart7MinTimer) {
+                      onStart7MinTimer(targetSid);
+                    }
+                  }}
+                  className="w-full sm:w-auto flex items-center justify-center gap-2 bg-indigo-600 hover:bg-indigo-500 text-white px-4 py-2.5 rounded-xl text-xs font-bold transition shadow-lg min-h-[42px] active:scale-95"
+                  title="7分間のインプットタイマーをスタート（解説モーダルを開いたまま学習を継続）"
+                >
+                  <Clock className="w-4 h-4 text-amber-300 animate-pulse" />
+                  <span>⚡ 7分タイマー開始（解説を開いたまま学習）</span>
+                </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                onSelectSession(targetSid);
-                setShowGuideModal(false);
-              }}
-              className="w-full sm:w-auto flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-500 text-white px-3.5 py-2.5 rounded-xl text-xs font-bold transition shadow min-h-[42px]"
-            >
-              <Play className="w-4 h-4 fill-current" />
-              <span>タイマーセットして閉じる</span>
-            </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSelectSession(targetSid);
+                    setShowGuideModal(false);
+                  }}
+                  className="w-full sm:w-auto flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-500 text-white px-3.5 py-2.5 rounded-xl text-xs font-bold transition shadow min-h-[42px]"
+                >
+                  <Play className="w-4 h-4 fill-current" />
+                  <span>タイマーセットして閉じる</span>
+                </button>
+              </>
+            )}
           </div>
 
           <button

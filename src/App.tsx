@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useMemo } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
@@ -62,14 +62,14 @@ import { ALL_250_SESSIONS, SessionMeta } from "./data/curriculumData";
 import { MarkdownContent } from "./components/MarkdownContent";
 import { Header } from "./components/Header";
 import { ModeTabs } from "./components/ModeTabs";
-import { TimerBar } from "./components/TimerBar";
+import { TodayStudyPanel } from "./components/TodayStudyPanel";
 import { ProgressSaveModal } from "./components/ProgressSaveModal";
 import { SessionGuideModal } from "./components/SessionGuideModal";
 import { SessionQuizModal } from "./components/SessionQuizModal";
 import { RandomQuizModal } from "./components/RandomQuizModal";
 import { FloatingTimer } from "./components/FloatingTimer";
 import { BottomNav } from "./components/BottomNav";
-import { DailyQueueSection } from "./components/DailyQueueSection";
+import { StreakSection } from "./components/StreakSection";
 import { CurriculumSection } from "./components/CurriculumSection";
 import { ScrollToTopButton } from "./components/ScrollToTopButton";
 import { AiSettingsModal } from "./components/AiSettingsModal";
@@ -335,6 +335,13 @@ export default function App() {
   const [saveNotes, setSaveNotes] = useState<string>("");
   const [savingProgress, setSavingProgress] = useState<boolean>(false);
 
+  // 15分サイクル自動化: 復習対象セッションの静音ガイド取得・想起確認状態
+  const [reviewGuideData, setReviewGuideData] = useState<SessionGuide | null>(null);
+  const [reviewGuideLoading, setReviewGuideLoading] = useState<boolean>(false);
+  const [reviewWordsRevealed, setReviewWordsRevealed] = useState<boolean>(false);
+  const chainOnProgressModalCloseRef = useRef(false);
+  const lastReviewSessionKeyRef = useRef<string>("");
+
   // Alarm Sound Effect (Web Audio API)
   const playAlarmSound = () => {
     if (!soundEnabled) return;
@@ -384,6 +391,27 @@ export default function App() {
   // A4 & A5: Queue & Streak State
   const [dailyQueueData, setDailyQueueData] = useState<DailyQueueData | null>(null);
   const [loadingQueue, setLoadingQueue] = useState<boolean>(false);
+
+  // 15分サイクル自動化: 今日のキュー先頭にある未完了「復習」項目を復習対象として自動選出
+  // 本日すでに復習ブロック(全復習項目の消化)を完了しているか（サーバー進捗ログで判定）
+  const reviewAlreadyDoneToday = useMemo(() => {
+    const todayStr = new Date().toISOString().slice(0, 10);
+    return recentStudyLogs.some((log) => log.phase === "review_block_completed" && log.timestamp.slice(0, 10) === todayStr);
+  }, [recentStudyLogs]);
+
+  const reviewTargetItem = useMemo(() => {
+    if (!dailyQueueData || reviewAlreadyDoneToday) return null;
+    return dailyQueueData.queue.find((item) => item.type === "review" && !(item.isDone || item.status === "done")) || null;
+  }, [dailyQueueData, reviewAlreadyDoneToday]);
+
+  // 本日の未完了「新規」セッション（学習対象チェーンの次候補）
+  const nextPendingNewItem = useMemo(() => {
+    if (!dailyQueueData) return null;
+    return dailyQueueData.queue.find((item) => item.type === "new" && !(item.isDone || item.status === "done")) || null;
+  }, [dailyQueueData]);
+
+  // 本日の復習・新規学習が両方とも残っていない状態
+  const allTodayDone = dailyQueueData !== null && !reviewTargetItem && !nextPendingNewItem;
 
   // B1 & B3: Curriculum & Milestone Test State
   const [selectedDomainFilter, setSelectedDomainFilter] = useState<"ALL" | "D1" | "D2" | "D3" | "D4">("ALL");
@@ -617,6 +645,115 @@ export default function App() {
     }
   };
 
+  // 復習フェーズ用: モーダルを開かずに解説(keyCheckpoints)だけを静かに取得・生成する
+  const fetchReviewGuideSilently = async (sessionId: string, theme: string, domain: string, tag: string) => {
+    setReviewGuideLoading(true);
+    setReviewGuideData(null);
+    try {
+      const res = await fetch("/api/generate-session-guide", {
+        method: "POST",
+        headers: getAiHeaders(),
+        body: JSON.stringify({ sessionId, theme, domain, tag, uid: currentUser.uid }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setReviewGuideData(data.guide);
+      }
+    } catch (err) {
+      console.error("Failed to fetch review guide:", err);
+    } finally {
+      setReviewGuideLoading(false);
+    }
+  };
+
+  // 復習フェーズ: 「想起した内容を確認する」タップ = ワード一覧を表示するだけ（次フェーズへは進まない）
+  const handleConfirmReviewRecall = () => {
+    setReviewWordsRevealed(true);
+  };
+
+  // 復習フェーズ: 「学習へ進む」タップ = 復習対象を消化完了として進捗保存し、フェーズ2へ進行
+  const handleAdvanceFromReview = async () => {
+    const finishedSessionId = reviewTargetItem?.sessionId;
+    if (finishedSessionId) {
+      try {
+        await fetch("/api/saveProgress", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            uid: currentUser.uid,
+            sessionId: finishedSessionId,
+            status: "done",
+            confidence: "○",
+            timeSpentSec: 180,
+            phase: "review_word_check",
+            notes: "復習ワード確認（自動フロー）",
+          }),
+        });
+      } catch (err) {
+        console.error("Failed to save review progress:", err);
+      }
+    }
+
+    const freshQueue = await fetchDailyQueue(targetPace);
+    await fetchUserProgress();
+
+    const stillHasReview = freshQueue?.queue.some((item) => item.type === "review" && !(item.isDone || item.status === "done"));
+    if (stillHasReview) {
+      // 復習A → 復習B... とキュー内の残り復習項目へ連鎖（reviewTargetItemが自動的に次項目を指す）
+      setReviewWordsRevealed(false);
+      return;
+    }
+
+    // 本日の復習ブロックが完了 → 1回だけ完了ログを記録し、以後は本日再表示しない
+    try {
+      await fetch("/api/saveProgress", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          uid: currentUser.uid,
+          sessionId: finishedSessionId || activeSessionId,
+          status: "done",
+          confidence: "○",
+          timeSpentSec: 0,
+          phase: "review_block_completed",
+          notes: "本日の復習ブロック完了",
+        }),
+      });
+      await fetchUserProgress();
+    } catch (err) {
+      console.error("Failed to record review block completion:", err);
+    }
+
+    // 学習フェーズへ: 本日最初の未完了「新規」セッションへ切り替えて連鎖開始（ボタン操作起点なのでここで解説を開いてよい）
+    const nextNew = freshQueue?.queue.find((item) => item.type === "new" && !(item.isDone || item.status === "done"));
+    const nextSid = nextNew?.sessionId || activeSessionId;
+    if (nextNew) {
+      setActiveSessionId(nextNew.sessionId);
+      setGenSourceSession(nextNew.sessionId);
+    }
+    playAlarmSound();
+    setTimerPhase("7min_study");
+    setSecondsLeft(420);
+    setTimerRunning(true);
+    triggerDesktopNotification(
+      "⏱️ 本日の復習完了！",
+      "学習フェーズを開始します。"
+    );
+    handleFetchSessionGuide(nextSid);
+  };
+
+  // 5分チェック完了(進捗保存モーダルを閉じた)後: 本日の次の未完了「新規」セッションへ自動連鎖
+  const handleAdvanceToNextSession = () => {
+    const nextNew = dailyQueueData?.queue.find((item) => item.type === "new" && !(item.isDone || item.status === "done"));
+    if (!nextNew) return;
+    setActiveSessionId(nextNew.sessionId);
+    setGenSourceSession(nextNew.sessionId);
+    setTimerPhase("7min_study");
+    setSecondsLeft(420);
+    setTimerRunning(true);
+    handleFetchSessionGuide(nextNew.sessionId);
+  };
+
   // Milestone Test Handler
   const handleStartMilestoneTest = async (milestone: { id: number; title: string; desc: string; target: string }) => {
     setActiveMilestone(milestone);
@@ -743,7 +880,7 @@ export default function App() {
   };
 
   // Fetch A4 Queue & A5 Streak/Heatmap (supports targetPace & forceRegenerate parameters)
-  const fetchDailyQueue = async (pace = targetPace, forceRegenerate = false) => {
+  const fetchDailyQueue = async (pace = targetPace, forceRegenerate = false): Promise<DailyQueueData | null> => {
     setLoadingQueue(true);
     try {
       const res = await fetch("/api/generateSessionQueue", {
@@ -757,15 +894,20 @@ export default function App() {
         try {
           localStorage.setItem("saa_daily_queue_backup_v2", JSON.stringify(data));
         } catch (_) {}
+        return data;
       }
+      return null;
     } catch (e) {
       console.error("Failed to fetch session queue:", e);
       const localQueue = localStorage.getItem("saa_daily_queue_backup_v2");
       if (localQueue) {
         try {
-          setDailyQueueData(JSON.parse(localQueue));
+          const parsed = JSON.parse(localQueue);
+          setDailyQueueData(parsed);
+          return parsed;
         } catch (_) {}
       }
+      return null;
     } finally {
       setLoadingQueue(false);
     }
@@ -818,9 +960,13 @@ export default function App() {
   }, [timerRunning, timerPhase]);
 
   // Automatic Phase Switch (A3)
+  // タイマー満了 or 「スキップ」ボタンで呼ばれる: どちらも明示的な操作起点のため、
+  // 次フェーズの解説/クイズをここで直接開いてよい（ページ読み込み時の受動的な自動オープンはしない）
   const handlePhaseAutoSwitch = () => {
     setTimerRunning(false);
     playAlarmSound();
+    setShowGuideModal(false);
+    setShowQuizModal(false);
 
     if (timerPhase === "3min_review") {
       setTimerPhase("7min_study");
@@ -830,6 +976,7 @@ export default function App() {
         "⏱️ 3分復習フェーズ終了！",
         "次は7分間のインプット学習フェーズ（公式ドキュメント・1概念1図作成）を開始してください。"
       );
+      handleFetchSessionGuide(activeSessionId);
     } else if (timerPhase === "7min_study") {
       setTimerPhase("5min_check");
       setSecondsLeft(300);
@@ -838,8 +985,10 @@ export default function App() {
         "⏱️ 7分インプット学習終了！",
         "次は5分間のアウトプット（3問演習・自己評価）フェーズです。"
       );
+      handleOpenProblemForSession(activeSessionId);
     } else if (timerPhase === "5min_check") {
       autoRecordPhaseLog("15min_cycle_completed");
+      chainOnProgressModalCloseRef.current = true;
       setShowProgressSaveModal(true);
       triggerDesktopNotification(
         "🎉 15分学習サイクル達成！",
@@ -869,10 +1018,18 @@ export default function App() {
   };
 
   // Manual Phase Switch
+  // フェーズタブの手動クリック起点（明示的な操作）: 対象フェーズの解説/クイズをその場で開く
   const switchPhase = (phase: "3min_review" | "7min_study" | "5min_check") => {
     setTimerPhase(phase);
     setSecondsLeft(PHASE_DURATIONS[phase]);
     setTimerRunning(false);
+    setShowGuideModal(false);
+    setShowQuizModal(false);
+    if (phase === "7min_study") {
+      handleFetchSessionGuide(activeSessionId);
+    } else if (phase === "5min_check") {
+      handleOpenProblemForSession(activeSessionId);
+    }
   };
 
   // Select Session (タイマーは自動起動せず、手動開始にする)
@@ -905,6 +1062,61 @@ export default function App() {
     handleFetchSessionQuiz(sessionId);
   };
 
+  // 15分サイクル自動化 1: 復習フェーズに入ったら、復習対象セッションが変わったタイミングで
+  // ワード表示状態をリセットし、裏で解説(keyCheckpoints)を静かに取得・生成しておく
+  useEffect(() => {
+    if (mainMode !== "study" || timerPhase !== "3min_review") return;
+    const key = reviewTargetItem?.sessionId || "";
+    if (!key || lastReviewSessionKeyRef.current === key) return;
+    lastReviewSessionKeyRef.current = key;
+    setReviewWordsRevealed(false);
+    if (reviewTargetItem) {
+      fetchReviewGuideSilently(reviewTargetItem.sessionId, reviewTargetItem.theme, reviewTargetItem.domain, reviewTargetItem.tag);
+    }
+  }, [mainMode, timerPhase, reviewTargetItem]);
+
+  // ボタン操作でのみ呼ばれる: 学習フェーズの解説を読み終えた → チェックフェーズへ進み、クイズを開く
+  const handleAdvanceFromStudyPhase = () => {
+    setShowGuideModal(false);
+    setTimerRunning(false);
+    playAlarmSound();
+    setTimerPhase("5min_check");
+    setSecondsLeft(300);
+    autoRecordPhaseLog("7min_study_done");
+    triggerDesktopNotification(
+      "⏱️ 7分インプット学習終了！",
+      "次は5分間のアウトプット（3問演習・自己評価）フェーズです。"
+    );
+    handleOpenProblemForSession(activeSessionId);
+  };
+
+  // ボタン操作でのみ呼ばれる: チェックフェーズのクイズが終わった → 進捗保存モーダルへ
+  const handleAdvanceFromQuizPhase = () => {
+    setShowQuizModal(false);
+    setTimerRunning(false);
+    playAlarmSound();
+    autoRecordPhaseLog("15min_cycle_completed");
+    chainOnProgressModalCloseRef.current = true;
+    setShowProgressSaveModal(true);
+    triggerDesktopNotification(
+      "🎉 15分学習サイクル達成！",
+      "15分サイクルを完遂しました！学習内容のメモと理解度を記録しましょう。"
+    );
+  };
+
+  // ボタン操作でのみ呼ばれる: 本日の復習項目が無い場合に「学習へ進む」を押した時の遷移
+  const handleStartStudyDirectly = () => {
+    const sid = nextPendingNewItem?.sessionId || activeSessionId;
+    if (nextPendingNewItem && activeSessionId !== nextPendingNewItem.sessionId) {
+      setActiveSessionId(nextPendingNewItem.sessionId);
+      setGenSourceSession(nextPendingNewItem.sessionId);
+    }
+    setTimerRunning(false);
+    setTimerPhase("7min_study");
+    setSecondsLeft(420);
+    handleFetchSessionGuide(sid);
+  };
+
   // Save Progress Final
   const handleSaveProgressSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -929,6 +1141,11 @@ export default function App() {
         await fetchDailyQueue();
         setShowProgressSaveModal(false);
         setSaveNotes("");
+        // 15分サイクル完了(チェックフェーズ経由)による保存の場合のみ、次の未完了セッションへ連鎖する
+        if (chainOnProgressModalCloseRef.current) {
+          chainOnProgressModalCloseRef.current = false;
+          handleAdvanceToNextSession();
+        }
       }
     } catch (err) {
       console.error("Failed to save progress submit:", err);
@@ -966,6 +1183,12 @@ export default function App() {
     setSecondsLeft(180);
     setShowProgressSaveModal(false);
     setSaveNotes("");
+
+    // 4b. 15分サイクル自動化の状態初期化
+    setReviewGuideData(null);
+    setReviewWordsRevealed(false);
+    chainOnProgressModalCloseRef.current = false;
+    lastReviewSessionKeyRef.current = "";
 
     // 5. アコーディオン表示・検索展開状態の初期化
     setExpandedAnswers({});
@@ -1278,14 +1501,11 @@ export default function App() {
         {/* MODE 1: 15-Minute Study Cycle Sections */}
         {mainMode === "study" && (
           <div className="space-y-6 animate-fadeIn">
-            {/* Step 2: A3 15-Minute Cycle Timer Bar & A2 Progress Persistence */}
+            {/* 今日の学習: フェーズ自動化(復習ワード/AI解説/クイズ)を統合したタイマー+今日のキュー */}
             <div ref={timerBarRef}>
-              <TimerBar
+              <TodayStudyPanel
                 activeSessionId={activeSessionId}
                 sessionProgressMap={sessionProgressMap}
-                handleSelectSession={handleSelectSession}
-                handleFetchSessionGuide={handleFetchSessionGuide}
-                handleOpenProblemForSession={handleOpenProblemForSession}
                 timerPhase={timerPhase}
                 switchPhase={switchPhase}
                 secondsLeft={secondsLeft}
@@ -1296,23 +1516,39 @@ export default function App() {
                 setSoundEnabled={setSoundEnabled}
                 notificationPermission={notificationPermission}
                 requestNotificationPermission={requestNotificationPermission}
-                setShowProgressSaveModal={setShowProgressSaveModal}
-                uid={currentUser.uid}
+                setShowProgressSaveModal={(show: boolean) => {
+                  // 手動で開いた場合は「完了による連鎖」フラグを必ずクリアしておく
+                  if (show) chainOnProgressModalCloseRef.current = false;
+                  setShowProgressSaveModal(show);
+                }}
+                guideLoading={guideLoading}
+                showGuideModal={showGuideModal}
+                handleFetchSessionGuide={handleFetchSessionGuide}
+                loadingQuiz={loadingQuiz}
+                showQuizModal={showQuizModal}
+                handleOpenProblemForSession={handleOpenProblemForSession}
+                reviewTargetItem={reviewTargetItem}
+                reviewGuideData={reviewGuideData}
+                reviewGuideLoading={reviewGuideLoading}
+                reviewWordsRevealed={reviewWordsRevealed}
+                onConfirmReviewRecall={handleConfirmReviewRecall}
+                onAdvanceFromReview={handleAdvanceFromReview}
+                onStartStudyDirectly={handleStartStudyDirectly}
+                allTodayDone={allTodayDone}
+                dailyQueueData={dailyQueueData}
+                targetPace={targetPace}
+                setTargetPace={setTargetPace}
+                fetchDailyQueue={fetchDailyQueue}
+                loadingQueue={loadingQueue}
+                handleSelectSession={handleSelectSession}
               />
             </div>
 
-            {/* Step 3: A4 今日のキュー自動生成 (ペース調整機能付) & A5 継続支援 (ストリーク & GitHub草風ヒートマップ) */}
-            <DailyQueueSection
+            {/* A5 継続支援 (ストリーク & GitHub草風ヒートマップ) */}
+            <StreakSection
               dailyQueueData={dailyQueueData}
-              targetPace={targetPace}
-              setTargetPace={setTargetPace}
-              fetchDailyQueue={fetchDailyQueue}
-              loadingQueue={loadingQueue}
               currentUser={currentUser}
               recentStudyLogs={recentStudyLogs}
-              handleFetchSessionGuide={handleFetchSessionGuide}
-              handleSelectSession={handleSelectSession}
-              handleOpenProblemForSession={handleOpenProblemForSession}
             />
           </div>
         )}
@@ -2614,6 +2850,11 @@ export default function App() {
           timerRunning={timerRunning}
           secondsLeft={secondsLeft}
           onStart7MinTimer={handleStartStudyTimer}
+          onAdvanceToNextPhase={
+            mainMode === "study" && timerPhase === "7min_study" && activeGuideData?.sessionId === activeSessionId
+              ? handleAdvanceFromStudyPhase
+              : undefined
+          }
         />
 
         {/* SESSION QUIZ MODAL (自動問題生成・演習 3問) */}
@@ -2636,6 +2877,11 @@ export default function App() {
             setMainMode("manage");
             setActiveTab("explorer");
           }}
+          onAdvanceToNextPhase={
+            mainMode === "study" && timerPhase === "5min_check" && quizSessionMeta.id === activeSessionId
+              ? handleAdvanceFromQuizPhase
+              : undefined
+          }
         />
 
         {/* Random Quiz Modal */}

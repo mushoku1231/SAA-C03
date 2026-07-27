@@ -17,6 +17,8 @@ interface SessionQuizModalProps {
   handleOpenKnowledgeExplorer: (sessionId: string) => void;
   handleDeleteSessionQuiz?: (sessionId: string) => Promise<void>;
   onSubmitQuizResult?: (sessionId: string, scorePct: number, answersMap: Record<string, number>, questions: KnowledgeItem[]) => Promise<void>;
+  // 15分サイクルのチェックフェーズ中のみ渡される: 押すと進捗保存(サイクル完了)へ進む
+  onAdvanceToNextPhase?: () => void;
 }
 
 export function SessionQuizModal({
@@ -34,6 +36,7 @@ export function SessionQuizModal({
   handleOpenKnowledgeExplorer,
   handleDeleteSessionQuiz,
   onSubmitQuizResult,
+  onAdvanceToNextPhase,
 }: SessionQuizModalProps) {
   const [answers, setAnswers] = useState<Record<string, number>>({});
   const [submitted, setSubmitted] = useState<boolean>(false);
@@ -283,10 +286,13 @@ export function SessionQuizModal({
                 ) : (
                   <button
                     type="button"
-                    onClick={() => setShowQuizModal(false)}
+                    onClick={() => {
+                      if (onAdvanceToNextPhase) onAdvanceToNextPhase();
+                      else setShowQuizModal(false);
+                    }}
                     className="px-5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-xl transition min-h-[36px]"
                   >
-                    完了して閉じる
+                    {onAdvanceToNextPhase ? "次へ進む（完了）" : "完了して閉じる"}
                   </button>
                 )}
               </div>
