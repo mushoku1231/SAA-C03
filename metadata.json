@@ -1,0 +1,6 @@
+{
+  "name": "SAA-C03 Knowledge Base",
+  "description": "AWS SAA-C03 15分学習ナレッジベース蓄積・検索・精錬システム (Cloud Functions for Firebase + Gemini + Firestore Vector Search)",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
