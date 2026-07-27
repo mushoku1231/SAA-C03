@@ -1,5 +1,5 @@
 import React, { useRef } from "react";
-import { Zap, ShieldCheck, Users, ChevronDown, UserCheck, HardDrive, Download, Upload, Cpu } from "lucide-react";
+import { Zap, ShieldCheck, ChevronDown, UserCheck, Download, Upload, Cpu } from "lucide-react";
 
 export interface UserProfile {
   uid: string;
@@ -53,13 +53,6 @@ export function Header({
             <div className="flex items-center gap-2 flex-wrap">
               <span className="text-xs font-mono font-bold text-indigo-400 bg-indigo-950 px-2 py-0.5 rounded border border-indigo-800">
                 AWS SAA-C03
-              </span>
-              <span className="text-[10px] bg-purple-950 text-purple-300 px-2 py-0.5 rounded border border-purple-800 font-mono">
-                15分高速サイクル & AI精錬
-              </span>
-              <span className="text-[10px] bg-emerald-950 text-emerald-300 px-2 py-0.5 rounded border border-emerald-800/80 font-mono flex items-center gap-1">
-                <HardDrive className="w-3 h-3 text-emerald-400" />
-                自動永続化ON
               </span>
             </div>
             <h1 className="text-base sm:text-lg font-black text-white mt-0.5 tracking-tight">
@@ -153,28 +146,13 @@ export function Header({
                     )}
                   </button>
                 ))}
+                <div className="px-3 pt-2 mt-1 border-t border-slate-800 text-[10px] text-slate-500 space-y-0.5">
+                  <div className="truncate">{currentUser.email}</div>
+                  <div className="truncate font-mono">users/{currentUser.uid}</div>
+                </div>
               </div>
             )}
           </div>
-        </div>
-      </div>
-
-      {/* Auth State Banner */}
-      <div className="bg-slate-900/90 border border-blue-900/50 rounded-2xl p-3 px-4 flex flex-wrap items-center justify-between gap-2 text-xs">
-        <div className="flex items-center gap-2 flex-wrap">
-          <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
-          <div className="text-slate-300 text-[11px] sm:text-xs">
-            <span className="font-bold text-white">認証状態: </span>
-            <span className="text-blue-300 font-mono font-medium">{currentUser.displayName}</span>
-            <span className="text-slate-500 hidden sm:inline ml-1">({currentUser.email})</span>
-          </div>
-        </div>
-        <div className="text-[11px] text-slate-400 flex items-center gap-1.5 ml-auto sm:ml-0">
-          <Users className="w-3.5 h-3.5 text-blue-400" />
-          <span className="hidden sm:inline">データ隔離: </span>
-          <code className="text-amber-300 font-mono text-[10px] bg-slate-950 px-1.5 py-0.5 rounded border border-slate-800">
-            users/{currentUser.uid}
-          </code>
         </div>
       </div>
 

@@ -1,11 +1,12 @@
 import React from "react";
 import { BookOpen, Brain, BarChart3, Database, Sparkles } from "lucide-react";
+import { ManageTab } from "../types";
 
 export type MobileNavTarget = "study" | "solve" | "analytics" | "manage";
 
 interface BottomNavProps {
   mainMode: "study" | "manage";
-  activeTab: "explorer" | "generate" | "solve" | "dedup" | "analytics";
+  activeTab: ManageTab;
   onSelectNav: (target: MobileNavTarget) => void;
   timerRunning?: boolean;
   bookmarkedCount?: number;

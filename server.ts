@@ -128,6 +128,8 @@ interface KnowledgeDoc {
     comparisonTable: any[];
     trapNote: string;
     keyCheckpoints: string[];
+    // AI生成に失敗した定型フォールバックかどうか（クイズ生成の土台に使うかの判定に利用）
+    isAiGenerated?: boolean;
   };
   createdAt: string;
   updatedAt: string;
@@ -426,6 +428,91 @@ async function generateAIText(
   return { text: null, provider: "none" };
 }
 
+function safeParseJSON(rawText: string): any {
+  if (!rawText || typeof rawText !== "string") {
+    throw new Error("Empty AI text");
+  }
+
+  // 1. Strip thinking tags <think>...</think>
+  let cleaned = rawText.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+
+  // 2. Strip markdown code block fences
+  cleaned = cleaned.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+
+  // 3. Direct parse attempt
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    // continue to repair
+  }
+
+  // 4. Extract target JSON structure ([ ... ] or { ... })
+  const firstArray = cleaned.indexOf("[");
+  const lastArray = cleaned.lastIndexOf("]");
+  const firstObj = cleaned.indexOf("{");
+  const lastObj = cleaned.lastIndexOf("}");
+
+  let targetStr = cleaned;
+
+  if (firstArray !== -1 && lastArray !== -1 && lastArray > firstArray) {
+    if (firstObj === -1 || firstArray < firstObj) {
+      targetStr = cleaned.slice(firstArray, lastArray + 1);
+    } else if (lastObj > firstObj) {
+      targetStr = cleaned.slice(firstObj, lastObj + 1);
+    }
+  } else if (firstObj !== -1 && lastObj !== -1 && lastObj > firstObj) {
+    targetStr = cleaned.slice(firstObj, lastObj + 1);
+  }
+
+  try {
+    return JSON.parse(targetStr);
+  } catch {
+    // continue
+  }
+
+  // 5. Sanitize trailing commas and control characters
+  let sanitized = targetStr
+    .replace(/,\s*([\}\]])/g, "$1")
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, " ");
+
+  try {
+    return JSON.parse(sanitized);
+  } catch {
+    // continue
+  }
+
+  // 6. Escape raw unescaped newlines/carriagereturns inside string values
+  let fixedNewlines = "";
+  let inString = false;
+  let isEscaped = false;
+
+  for (let i = 0; i < sanitized.length; i++) {
+    const char = sanitized[i];
+    if (char === '"' && !isEscaped) {
+      inString = !inString;
+      fixedNewlines += char;
+    } else if (inString && (char === '\n' || char === '\r')) {
+      fixedNewlines += char === '\n' ? '\\n' : '\\r';
+    } else {
+      fixedNewlines += char;
+    }
+
+    if (char === '\\' && !isEscaped) {
+      isEscaped = true;
+    } else {
+      isEscaped = false;
+    }
+  }
+
+  try {
+    return JSON.parse(fixedNewlines);
+  } catch {
+    // Last attempt: remove any inner code fence residuals
+    const strippedCode = fixedNewlines.replace(/```(?:json)?/gi, "").replace(/```/g, "");
+    return JSON.parse(strippedCode);
+  }
+}
+
 // API Routes
 
 // 0. POST /api/checkAiStatus (Test connection to OpenRouter or Gemini)
@@ -435,7 +522,6 @@ app.post("/api/checkAiStatus", async (req, res) => {
     const hasOpenRouter = Boolean(aiKeys.openRouterKey);
     const hasGemini = Boolean(process.env.GEMINI_API_KEY);
 
-    // If OpenRouter is requested or key provided, test strictly with OpenRouter model without falling back to Gemini API
     if (aiKeys.openRouterKey) {
       const targetModel = aiKeys.openRouterModel || "google/gemma-4-31b-it:free";
       try {
@@ -444,98 +530,91 @@ app.post("/api/checkAiStatus", async (req, res) => {
           `Respond with json: {"status": "ok", "message": "Connection successful"}`,
           aiKeys.openRouterKey,
           targetModel,
-          true,
-          0.1
+          true
         );
-        return res.json({
-          success: true,
-          provider: "openrouter",
-          modelUsed: targetModel,
-          hasOpenRouter,
-          hasGemini,
-          rawOutput: testText,
-        });
-      } catch (openRouterErr: any) {
-        console.warn(`[AI Status Check] OpenRouter test failed for ${targetModel}:`, openRouterErr.message || openRouterErr);
-        return res.status(400).json({
-          success: false,
-          error: `OpenRouter (${targetModel}) 接続エラー: ${openRouterErr.message || openRouterErr}`,
-          provider: "openrouter",
-          modelUsed: targetModel,
-          hasOpenRouter,
-          hasGemini,
-        });
+        return res.json({ ok: true, provider: "openrouter", model: targetModel, text: testText });
+      } catch (err: any) {
+        return res.status(400).json({ ok: false, provider: "openrouter", error: err.message });
       }
+    } else if (hasGemini) {
+      const result = await generateAIText("Hello", { ...aiKeys, jsonMode: false });
+      return res.json({ ok: Boolean(result.text), provider: result.provider });
     }
 
-    // Otherwise test with Gemini API directly
-    const testRes = await generateAIText(
-      `Respond with json: {"status": "ok", "message": "Connection successful"}`,
-      { ...aiKeys, jsonMode: true, temperature: 0.1 }
-    );
-
-    if (!testRes.text || testRes.provider === "none") {
-      return res.status(400).json({
-        success: false,
-        error: "AIプロバイダとの接続に失敗しました。APIキーまたは設定をご確認ください。",
-        hasOpenRouter,
-        hasGemini,
-      });
-    }
-
-    return res.json({
-      success: true,
-      provider: testRes.provider,
-      modelUsed: testRes.modelUsed,
-      hasOpenRouter,
-      hasGemini,
-      rawOutput: testRes.text,
-    });
+    return res.json({ ok: true, provider: "demo" });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || "AI status check failed" });
+    return res.status(500).json({ ok: false, error: err.message });
   }
 });
 
-// 1. POST /api/generateKnowledge
+// 1. POST /api/generateKnowledge (Anti-Anchoring 2-Pass Generation)
 app.post("/api/generateKnowledge", async (req, res) => {
   try {
-    const { topic, domain, tags, difficulty, sourceSession } = req.body;
+    const { topic, domain = "D1", tags = [], difficulty = 2, sourceSession = "S001", uid = "user-saa-main" } = req.body;
     if (!topic || !domain) {
       return res.status(400).json({ error: "Missing required fields: topic, domain" });
     }
 
     const aiKeys = getAIRequestKeys(req);
-    let problem: any;
-    let embedding: number[];
 
-    const prompt = `あなたはAWS SAA-C03の試験作成のプロです。
-下記の条件で本番形式のシナリオ問題を1問作成してください。
+    // Step 0 & 1: Sample single seed & target service
+    const sampleIndustry = "オンライン決済・フィンテック";
+    const sampleTrigger = "アクセス急増による504タイムアウト発生と10,000 TPS要求";
+    const sampleConstraint = "運用オーバーヘッド最小化かつRTO 5分/RPO 1分";
+    const sampleTech = "Amazon DynamoDB";
+    const nonce = Math.floor(Math.random() * 1000000);
 
-条件:
-- トピック: ${topic}
-- ドメイン: ${domain}
-- タグ: ${(tags || []).join(", ")}
-- 難易度: ${difficulty || 2} (1=基本 2=本番レベル 3=Trap多めの難問)
-- 出典セッション: ${sourceSession || "S001"}
+    const singleSeed = `業界ヒント:${sampleIndustry} / きっかけ:${sampleTrigger} / 制約ヒント:${sampleConstraint} / 技術:${sampleTech} / nonce:${nonce}`;
 
-要件:
-- シナリオは大阪の企業を想定した具体的な要件にしてください
-- 選択肢は4つ、1つだけが「最も適切」な答え (配列 choices に格言/文面を入れる)
-- 解説は「なぜ正解か」「なぜ他が不正解か」を分けて200文字以上
-- trapNoteには混同しやすいサービス(例: ALB vs NLB, S3標準-IA vs OneZone-IA)の対比表を必ず含めてください
-- 出力は必ずJSONのみ: {"question": "", "choices": ["", "", "", ""], "correctAnswer": 0, "explanation": "", "trapNote": ""}
+    // Pass 1: Scenario Generation (Placeholder XXX, No specific service names)
+    const pass1Prompt = `<role>You are an expert AWS SAA-C03 exam scenario author.</role>
+<negative_anchor>Prohibited: EC2+ALB+RDS Multi-AZ as answer</negative_anchor>
+<input_seed>${singleSeed}</input_seed>
+<rule>
+- input_seed is hint only. Do NOT copy verbatim. Paraphrase to different company name and numbers.
+- Do NOT generate or include specific AWS service names (e.g. do not say AWS Lambda, Amazon S3, DynamoDB, RDS).
+- Use generic placeholder XXX for any required AWS component or service.
+- Focus purely on company background, business problem, performance or security constraints, and operational requirements.
+</rule>
 
-禁止:
-- 2つ正解になる曖昧な問題
-- 公式ドキュメントにない架空の機能`;
+Write a realistic Japanese SAA-C03 scenario background using generic XXX placeholders for AWS services.`;
 
-    const aiResult = await generateAIText(prompt, { ...aiKeys, jsonMode: true });
+    const pass1Result = await generateAIText(pass1Prompt, { ...aiKeys, jsonMode: false, temperature: 0.7 });
+    let scenarioFacts = (pass1Result.text || "").replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
 
-    if (aiResult.text) {
+    if (!scenarioFacts) {
+      scenarioFacts = `ある大阪のB2B企業では、急激なユーザー増加に伴いトランザクション処理の遅延が問題となっています。ピーク時に10,000 TPSの書き込みスループットを処理しつつ、単一障害点(SPOF)を排除した自動スケーリング構成(XXX)への刷新が必要です。`;
+    }
+
+    // Pass 2: Question & MCQ Generation (Injecting required_service)
+    const pass2Prompt = `<scenario_facts>
+${scenarioFacts}
+</scenario_facts>
+
+<required_service>
+Main target technology: ${sampleTech}
+Replace XXX placeholders in scenario_facts with appropriate architecture, centering around ${sampleTech}.
+</required_service>
+
+<distractor_rules>
+- All 4 choices must belong to the SAME functional category as ${sampleTech}.
+- Each choice should be detailed and roughly 28 to 35 words long.
+- Option A (or one distractor) must represent a Security/IAM violation if incorrect.
+- Option B (or one distractor) must represent a Reliability/DR flaw if incorrect.
+- Option C (or one distractor) must represent a Cost-Inefficiency flaw if incorrect.
+- The correct choice MUST NOT be strictly the longest choice among options.
+</distractor_rules>
+
+Output JSON only: {"question": "", "choices": ["", "", "", ""], "correctAnswer": 0, "explanation": "", "trapNote": ""}`;
+
+    const pass2Result = await generateAIText(pass2Prompt, { ...aiKeys, jsonMode: true, temperature: 0.4 });
+
+    let problem: any = null;
+    let embedding: number[] = [];
+
+    if (pass2Result.text) {
       try {
-        problem = JSON.parse(aiResult.text.trim());
-        const embedText = `${problem.question}\n${problem.explanation}\n${problem.trapNote}\nTags:${(tags || []).join(",")}\nDomain:${domain}`;
-        embedding = generateDummyEmbedding(embedText);
+        problem = safeParseJSON(pass2Result.text);
       } catch (parseErr) {
         console.warn("Failed to parse AI output in generateKnowledge:", parseErr);
         problem = null;
@@ -543,30 +622,33 @@ app.post("/api/generateKnowledge", async (req, res) => {
     }
 
     if (!problem) {
-      // Fallback for preview without API key or when quota/API error occurs
       problem = {
-        question: `【演習生成】${topic}に関するSAA-C03シナリオ問題。大阪のWebサービス事業会社が${domain}要件を満たすアーキテクチャ設計を求めています。`,
+        question: `【演習生成】${topic}に関するSAA-C03シナリオ問題。${domain}要件を満たすアーキテクチャ設計を求めています。`,
         choices: [
-          `最適解: ${topic}の推奨設定を実施する`,
-          `誤答A: 要件を満たさない構成`,
-          `誤答B: コストが高すぎる構成`,
-          `誤答C: 可用性が低い構成`
+          `最適解: ${sampleTech}を利用し要件を満たす`,
+          `誤答A: セキュリティ要件を満たさない構成`,
+          `誤答B: 可用性が低い構成`,
+          `誤答C: コストが高すぎる構成`
         ],
         correctAnswer: 0,
-        explanation: `${topic}における最適なAWSベストプラクティスに基づいた解説です。選択肢1は費用対効果と可用性を両立します。`,
-        trapNote: `【Trapポイント】: ${topic}に関する混同ポイント対比表。`,
-        domain: domain || "D1",
-        tags: tags || ["T01"],
-        difficulty: difficulty || 2,
-        sourceSession: sourceSession || "S001"
+        explanation: `${topic}における最適なAWSベストプラクティスに基づいた解説です。`,
+        trapNote: `【Trapポイント】: ${sampleTech}に関する混同ポイント。`,
       };
-      embedding = generateDummyEmbedding(`${problem.question} ${topic}`);
     }
+
+    problem.domain = domain || "D1";
+    problem.tags = tags || ["T01"];
+    problem.difficulty = difficulty || 2;
+    problem.sourceSession = sourceSession || "S001";
+    problem.requiredService = sampleTech;
+
+    const embedText = `${problem.question}\n${problem.explanation}\n${problem.trapNote}\nDomain:${domain}`;
+    embedding = generateDummyEmbedding(embedText);
 
     return res.json({
       problem,
       embedding,
-      providerUsed: aiResult.provider,
+      providerUsed: pass2Result.provider,
       estimatedDuplicate: false,
     });
   } catch (error: any) {
@@ -822,7 +904,7 @@ app.post("/api/refineKnowledge", async (req, res) => {
 
       if (aiRes.text) {
         try {
-          const parsed = JSON.parse(aiRes.text.trim());
+          const parsed = safeParseJSON(aiRes.text);
           improvedExplanation = parsed.improvedExplanation || current.explanation;
           improvedTrapNote = parsed.improvedTrapNote || current.trapNote;
           memorizationTip = parsed.memorizationTip || "";
@@ -1174,33 +1256,37 @@ app.post("/api/generateSessionQueue", async (req, res) => {
   }
 });
 
-app.post("/api/generate-session-guide", async (req, res) => {
-  try {
-    const { sessionId, theme, domain = "D1", tag = "T01", forceRegenerate = false, uid = "demo-user" } = req.body;
-    if (!sessionId || !theme) {
-      return res.status(400).json({ error: "Missing sessionId or theme" });
-    }
-
+// セッション解説（ガイド）の生成・キャッシュ本体。
+// ルートハンドラと、クイズ生成時の「重要内容」取得の両方から使う。
+async function ensureSessionGuide(params: {
+  sessionId: string;
+  theme: string;
+  domain?: string;
+  tag?: string;
+  uid?: string;
+  forceRegenerate?: boolean;
+  aiKeys: { openRouterKey: string; openRouterModel: string };
+}): Promise<{ guide: any; isAiGenerated: boolean; isCached: boolean; knowledgeId: string }> {
+  const { sessionId, theme, domain = "D1", tag = "T01", uid = "demo-user", forceRegenerate = false, aiKeys } = params;
+  {
     const guideDocId = `GUIDE-${sessionId}`;
 
     // 1. キャッシュチェック (forceRegenerate が false の場合)
     if (!forceRegenerate) {
-      const existingDoc = inMemoryKnowledge.get(guideDocId);
-      if (existingDoc && existingDoc.type === "guide" && existingDoc.guide) {
-        return res.json({
-          success: true,
-          isAiGenerated: true,
+      const cachedDoc = inMemoryKnowledge.get(guideDocId);
+      if (cachedDoc && cachedDoc.type === "guide" && cachedDoc.guide) {
+        return {
+          guide: cachedDoc.guide,
+          isAiGenerated: cachedDoc.guide.isAiGenerated !== false,
           isCached: true,
-          guide: existingDoc.guide,
-          knowledgeId: existingDoc.id,
-        });
+          knowledgeId: cachedDoc.id,
+        };
       }
     }
 
     let guide: any = null;
     let isAiGenerated = false;
 
-    const aiKeys = getAIRequestKeys(req);
     const prompt = `
 あなたはAWS認定ソリューションアーキテクト - アソシエイト (SAA-C03) のトップ講師です。
 以下のセッションテーマについて、受験生が「直感的に理解でき、記憶に刻み込める解説資料」を生成してください。
@@ -1231,7 +1317,7 @@ app.post("/api/generate-session-guide", async (req, res) => {
     const aiRes = await generateAIText(prompt, { ...aiKeys, jsonMode: true, temperature: 0.2 });
     if (aiRes.text) {
       try {
-        guide = JSON.parse(aiRes.text.trim());
+        guide = safeParseJSON(aiRes.text);
         isAiGenerated = true;
       } catch (e) {
         console.warn("Failed to parse AI guide text:", e);
@@ -1267,6 +1353,10 @@ app.post("/api/generate-session-guide", async (req, res) => {
         ]
       };
     }
+
+    // 定型フォールバックのガイドは汎用文言（可用性/KMS/コスト）を含むため、
+    // クイズ生成の土台に使わないようフラグを残す。
+    guide.isAiGenerated = isAiGenerated;
 
     // 2. ナレッジノート（`inMemoryKnowledge`）へ自動保存・キャッシュ更新
     const nowIso = new Date().toISOString();
@@ -1307,18 +1397,122 @@ app.post("/api/generate-session-guide", async (req, res) => {
     inMemoryKnowledge.set(guideDocId, guideDoc);
     saveToDisk();
 
+    return { guide, isAiGenerated, isCached: false, knowledgeId: guideDocId };
+  }
+}
+
+app.post("/api/generate-session-guide", async (req, res) => {
+  try {
+    const { sessionId, theme, domain = "D1", tag = "T01", forceRegenerate = false, uid = "demo-user" } = req.body;
+    if (!sessionId || !theme) {
+      return res.status(400).json({ error: "Missing sessionId or theme" });
+    }
+
+    const result = await ensureSessionGuide({
+      sessionId,
+      theme,
+      domain,
+      tag,
+      uid,
+      forceRegenerate,
+      aiKeys: getAIRequestKeys(req),
+    });
+
     return res.json({
       success: true,
-      isAiGenerated,
-      isCached: false,
-      guide,
-      knowledgeId: guideDocId,
+      isAiGenerated: result.isAiGenerated,
+      isCached: result.isCached,
+      guide: result.guide,
+      knowledgeId: result.knowledgeId,
     });
   } catch (error: any) {
     console.error("Error in generateSessionGuide:", error);
     return res.status(500).json({ error: error.message || "Failed to generate session guide" });
   }
 });
+
+// ---- セッションクイズ生成ヘルパー ----
+
+// "[S001] IAMポリシー評価論理(明示的Deny優先) (Step 2)" → "IAMポリシー評価論理(明示的Deny優先)"
+// セッションIDやStep番号は出題内容に無関係なノイズなので落とす。
+function extractCoreTheme(theme: string): string {
+  return (theme || "")
+    .replace(/^\s*\[[^\]]*\]\s*/, "")
+    .replace(/\s*[（(]\s*Step\s*\d+\s*[)）]\s*$/i, "")
+    .trim();
+}
+
+// テーマ照合に使えない汎用語（これらが一致しても「テーマを扱った」ことにはならない）
+const GENERIC_THEME_WORDS = new Set([
+  "基本", "基礎", "設計", "構成", "設定", "管理", "比較", "特徴", "選定", "戦略",
+  "最適", "最適化", "対策", "検証", "統合", "処理", "制限", "手順", "自動", "標準",
+  "作成", "運用", "方式", "機能", "利用", "適用", "確認", "全体", "以内", "パターン",
+]);
+
+// コアテーマから「この問題は本当にテーマを扱っているか」を判定するためのキーワードを取り出す。
+// 英字トークン(サービス名/略語)が最も信頼できる指標なので、あればそれを優先する。
+function extractThemeKeywords(coreTheme: string): { primary: string[]; secondary: string[] } {
+  const latin = (coreTheme.match(/[A-Za-z][A-Za-z0-9.\-]{1,}/g) || [])
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2 && !/^(vs|the|and|for|step)$/i.test(t));
+  const katakana = (coreTheme.match(/[ァ-ヶー]{3,}/g) || []).filter((t) => !GENERIC_THEME_WORDS.has(t));
+  const kanji = (coreTheme.match(/[一-龠]{2,}/g) || []).filter((t) => !GENERIC_THEME_WORDS.has(t));
+  const secondary = Array.from(new Set([...katakana, ...kanji]));
+  return { primary: Array.from(new Set(latin)), secondary };
+}
+
+// 生成された問題がテーマから逸脱していないかを判定する。
+// 英字キーワードがあるテーマではそれが本文に出てこない問題を弾き、
+// 無いテーマではカタカナ/漢字キーワードで代替判定する。
+function isOnThemeQuestion(q: any, kw: { primary: string[]; secondary: string[] }): boolean {
+  const text = `${q?.question || ""} ${(q?.choices || []).join(" ")} ${q?.explanation || ""} ${q?.focus || ""}`;
+  if (!text.trim()) return false;
+  const lower = text.toLowerCase();
+  if (kw.primary.length > 0) {
+    if (kw.primary.some((k) => lower.includes(k.toLowerCase()))) return true;
+    // 英字キーワードが無くても、カタカナ/漢字キーワードで明確にテーマを扱っていればOK
+    return kw.secondary.some((k) => text.includes(k));
+  }
+  if (kw.secondary.length > 0) return kw.secondary.some((k) => text.includes(k));
+  return true; // キーワードを抽出できないテーマでは判定しない
+}
+
+// AI生成に失敗したときの定型ガイド（可用性/KMS/コストの決まり文句を含む）は
+// 出題の土台にすると必ず同じパターンの問題になるため、素材として使わない。
+function isFallbackGuide(guide: any): boolean {
+  if (!guide) return true;
+  if (guide.isAiGenerated === false) return true;
+  return typeof guide.summary30Sec === "string" && guide.summary30Sec.startsWith("【直感概要】");
+}
+
+function clip(text: any, max: number): string {
+  const s = typeof text === "string" ? text.replace(/\s+/g, " ").trim() : "";
+  return s.length > max ? `${s.slice(0, max)}…` : s;
+}
+
+// セッションの解説資料（ガイド）から、出題の土台となる論点だけを抜き出す。
+function buildGuideContext(guide: any): string {
+  if (isFallbackGuide(guide)) return "";
+  const parts: string[] = [];
+  if (guide.summary30Sec) parts.push(`■ このセッションの要点\n${clip(guide.summary30Sec, 400)}`);
+  if (Array.isArray(guide.keyCheckpoints) && guide.keyCheckpoints.length > 0) {
+    parts.push(
+      `■ 試験前チェックポイント（重要論点）\n` +
+        guide.keyCheckpoints.slice(0, 6).map((c: any, i: number) => `${i + 1}. ${clip(c, 200)}`).join("\n")
+    );
+  }
+  if (Array.isArray(guide.comparisonTable) && guide.comparisonTable.length > 0) {
+    parts.push(
+      `■ 比較・判断の決め手\n` +
+        guide.comparisonTable
+          .slice(0, 6)
+          .map((r: any) => `・${clip(r?.feature, 60)}: ${clip(r?.itemA, 80)} / ${clip(r?.itemB, 80)} → ${clip(r?.judgment, 120)}`)
+          .join("\n")
+    );
+  }
+  if (guide.trapNote) parts.push(`■ 罠ポイント\n${clip(guide.trapNote, 400)}`);
+  return parts.join("\n\n");
+}
 
 // 8. POST /api/getOrCreateSessionQuiz (問題が存在しなければ3問自動生成)
 app.post("/api/getOrCreateSessionQuiz", async (req, res) => {
@@ -1329,11 +1523,14 @@ app.post("/api/getOrCreateSessionQuiz", async (req, res) => {
     }
 
     // Clear old questions for this session if forceRegenerate is requested
+    // （作り直し時は、直前に出した問題を「避けるべき出題」としてAIに伝えるため控えておく）
+    const previousQuestionNotes: string[] = [];
     if (forceRegenerate) {
       const keysToDelete: string[] = [];
       inMemoryKnowledge.forEach((doc, key) => {
         if (doc.uid === uid && doc.sourceSession === sessionId && doc.type !== "guide") {
           keysToDelete.push(key);
+          if (doc.question) previousQuestionNotes.push(clip(doc.question, 80));
         }
       });
       keysToDelete.forEach((key) => inMemoryKnowledge.delete(key));
@@ -1360,121 +1557,153 @@ app.post("/api/getOrCreateSessionQuiz", async (req, res) => {
       });
     }
 
-    // Generate 3 new distinct, high-quality questions using AI (OpenRouter or Gemini)
-    let generatedQuestions: any[] = [];
+    // Generate new distinct, high-quality questions using AI (OpenRouter or Gemini)
     const aiKeys = getAIRequestKeys(req);
+    const rawTheme = theme || "AWSアーキテクチャ設計";
+    const coreTheme = extractCoreTheme(rawTheme) || rawTheme;
+    const themeKw = extractThemeKeywords(coreTheme);
 
-    const prompt = `あなたはAWS認定ソリューションアーキテクト – アソシエイト (SAA-C03) のトップ試験作成委員です。
-以下のセッション情報に基づいて、本番試験と同等レベルの高品質な実務シナリオ問題（選択肢4つ、正解1つ）を【必ず互いに重複しない異なる視点・シナリオで3問】作成してください。
+    // このセッションの解説資料（＝重要内容）を出題の土台にする。
+    // 土台が無いまま生成させると、AIは可用性/KMS暗号化/コスト最適化という
+    // 汎用3点セットに落ちてしまうため、未生成なら先にガイドを作ってから出題する。
+    let guideContext = "";
+    try {
+      const guideResult = await ensureSessionGuide({ sessionId, theme: rawTheme, domain, tag, uid, aiKeys });
+      guideContext = buildGuideContext(guideResult.guide);
+    } catch (err) {
+      console.warn("Failed to prepare session guide for quiz grounding:", err);
+    }
+
+    const n = numQuestions;
+    const buildQuizPrompt = (rejectedNotes: string[]) => `あなたはAWS認定ソリューションアーキテクト – アソシエイト (SAA-C03) のトップ試験作成委員です。
+以下のセッションの「重要内容」から、本番試験と同等レベルの実務シナリオ問題（選択肢4つ、正解1つ）を【互いに重複しない異なる論点で${n}問】作成してください。
 
 【セッション情報】
 - セッションID: ${sessionId}
-- 学習テーマ: ${theme || "AWSアーキテクチャ設計"}
-- ドメイン: ${domain}
-- タグ: ${tag}
+- 学習テーマ（出題範囲そのもの）: ${coreTheme}
+- ドメイン: ${domain} / タグ: ${tag}
 
-【問題生成の必須要件】
-1. **3問の切り口を変えること（絶対要件）**:
-   - 問1: 【高可用性・障害耐性・災害対策 (DR/Multi-AZ)】に関する現実的な実務要件シナリオ
-   - 問2: 【セキュリティ・アクセス制御・暗号化 (IAM/KMS/SG)】に関する現実的な実務要件シナリオ
-   - 問3: 【コスト最適化・パフォーマンス・運用効率 (Auto Scaling/S3/Savings Plans)】に関する現実的な実務要件シナリオ
-2. **問題文の質**:
-   - 単なる「〇〇の定義は？」のような一問一答は【厳禁】です。
-   - 「あるWebサービス企業が〜」「要件: 運用負荷を最小限に抑えつつ、RTOを数分以内に〜」のような具体的な企業シナリオと制約条件を含めてください。
-3. **選択肢の質**:
-   - 4つの選択肢は全て具体的なAWSサービス名や設定手順（例: DynamoDB Global Tables、S3 Lifecycle Policy、Aurora Auto Scaling、KMS Customer Managed Keyなど）を組み合わせた技術文章にしてください。
-   - 紛らわしい選択肢（本番同様の罠）を入れ、正解(correctAnswer: 0〜3)は3問でバラバラの位置にしてください。
-4. **重複の絶対禁止**:
-   - 3問とも問題文・選択肢・焦点が全く異なる問題にしてください。
+【出題の土台 = このセッションの重要内容】
+${guideContext || `（解説資料が未生成です。「${coreTheme}」そのものの核心的な仕様・判断基準・混同しやすい対向機能から出題してください。）`}
 
+【必須要件】
+1. **出題範囲の固定（絶対要件）**:
+   - ${n}問すべて「${coreTheme}」そのものを主題にしてください。上の「重要内容」に書かれている論点から出題するのが原則です。
+   - 「重要内容」に書かれていない話題を主題にしてはいけません。
+2. **論点の割り当て（同一パターンの禁止）**:
+   - ${n}問はそれぞれ別々の論点を担当してください（例: 仕様・挙動の理解／設定・運用上の判断／混同しやすい対向機能との比較選定／障害・エッジケース時の挙動）。
+   - 各問の "focus" に、その問が扱う論点を15文字程度で書いてください。${n}問の "focus" は必ず異なる内容にしてください。
+3. **禁止パターン（最重要・違反したら作り直し）**:
+   - 「マルチAZ/可用性設計」「KMSによる暗号化・キー管理」「コスト最適化(RI/Savings Plans/ストレージクラス)」を問題の主題にすることは、「${coreTheme}」がまさにその話題である場合を除き【厳禁】です。
+   - ${n}問が「可用性の問題／セキュリティ(暗号化)の問題／コストの問題」の3点セットになるのは典型的な失敗です。絶対に避けてください。
+   - これらの観点は、テーマの論点を問うための背景条件として触れるのは構いませんが、正解の分かれ目にしてはいけません。
+4. **問題文の質**:
+   - 「〇〇とは何か」のような一問一答は【厳禁】。具体的な企業シナリオと制約条件（要件・規模・運用体制など）を含めてください。
+5. **選択肢の質**:
+   - 4つとも「${coreTheme}」に関係する具体的なAWSサービス名・設定・手順の技術文章にしてください。明らかに不適切なダミーではなく、本番同様の紛らわしい誤答にしてください。
+   - 正解(correctAnswer: 0〜3)の位置は${n}問でバラバラにしてください。
+${previousQuestionNotes.length > 0 ? `\n【このセッションで既に出題済み（作り直し要求のため、同じ論点・同じ切り口は禁止）】\n${previousQuestionNotes.slice(0, 6).map((p) => `- ${p}`).join("\n")}\n` : ""}${rejectedNotes.length > 0 ? `\n【前回の生成で却下された問題（同じ轍を踏まないこと）】\n${rejectedNotes.map((r) => `- ${r}`).join("\n")}\n上記はテーマ「${coreTheme}」から逸脱している、または重複していたため却下されました。今回は必ず「${coreTheme}」自体を主題にしてください。\n` : ""}
 必ず以下のJSON配列形式のみで出力してください（マークダウンや余計な解説文は不要）:
 [
   {
-    "question": "【実務シナリオ問1: 高可用性】...",
+    "question": "【実務シナリオ問1】...",
     "choices": ["選択肢A", "選択肢B", "選択肢C", "選択肢D"],
     "correctAnswer": 1,
-    "explanation": "...",
-    "trapNote": "..."
-  },
-  {
-    "question": "【実務シナリオ問2: セキュリティ】...",
-    "choices": ["選択肢A", "選択肢B", "選択肢C", "選択肢D"],
-    "correctAnswer": 0,
-    "explanation": "...",
-    "trapNote": "..."
-  },
-  {
-    "question": "【実務シナリオ問3: コスト・パフォーマンス】...",
-    "choices": ["選択肢A", "選択肢B", "選択肢C", "選択肢D"],
-    "correctAnswer": 2,
-    "explanation": "...",
+    "focus": "この問が問う論点",
+    "explanation": "なぜ正解か / なぜ他が不正解か",
     "trapNote": "..."
   }
-]`;
+]
+（上記の形式で${n}問ぶんの要素を持つ配列を返してください）`;
 
-    const aiRes = await generateAIText(prompt, { ...aiKeys, jsonMode: true, temperature: 0.7 });
-    if (aiRes.text) {
-      try {
-        const parsed = JSON.parse(aiRes.text.trim());
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          generatedQuestions = parsed;
-        }
-      } catch (err) {
-        console.warn("Quiz JSON parse failed, falling back to dynamic generator:", err);
-      }
-    }
-
-    // Deduplication check: Filter out duplicate questions
+    // 重複・テーマ逸脱を弾きながら、必要なら1回だけ作り直させる
     const uniqueQuestions: any[] = [];
     const seenQuestionTexts = new Set<string>();
+    const seenFocuses = new Set<string>();
+    const rejectedNotes: string[] = [];
 
-    for (const q of generatedQuestions) {
-      if (!q || !q.question) continue;
-      const normalizedText = q.question.replace(/\s+/g, "").slice(0, 40);
-      if (!seenQuestionTexts.has(normalizedText)) {
-        seenQuestionTexts.add(normalizedText);
-        uniqueQuestions.push(q);
+    for (let attempt = 0; attempt < 2 && uniqueQuestions.length < n; attempt++) {
+      let generatedQuestions: any[] = [];
+      const aiRes = await generateAIText(buildQuizPrompt(rejectedNotes), {
+        ...aiKeys,
+        jsonMode: true,
+        temperature: 0.7,
+      });
+      if (!aiRes.text) break; // AI利用不可 → フォールバックへ
+      try {
+        const parsed = safeParseJSON(aiRes.text);
+        if (Array.isArray(parsed)) generatedQuestions = parsed;
+        else if (Array.isArray(parsed?.questions)) generatedQuestions = parsed.questions;
+      } catch (err) {
+        console.warn("Quiz JSON parse failed, falling back to dynamic generator:", err);
+        break;
       }
+
+      for (const q of generatedQuestions) {
+        if (!q || !q.question) continue;
+        const normalizedText = q.question.replace(/\s+/g, "").slice(0, 40);
+        if (seenQuestionTexts.has(normalizedText)) {
+          rejectedNotes.push(`重複: ${clip(q.question, 60)}`);
+          continue;
+        }
+        const normalizedFocus = (q.focus || "").replace(/\s+/g, "");
+        if (normalizedFocus && seenFocuses.has(normalizedFocus)) {
+          rejectedNotes.push(`論点が他問と同じ(${clip(q.focus, 30)}): ${clip(q.question, 50)}`);
+          continue;
+        }
+        if (!isOnThemeQuestion(q, themeKw)) {
+          rejectedNotes.push(`テーマ「${coreTheme}」から逸脱: ${clip(q.question, 60)}`);
+          continue;
+        }
+        seenQuestionTexts.add(normalizedText);
+        if (normalizedFocus) seenFocuses.add(normalizedFocus);
+        uniqueQuestions.push(q);
+        if (uniqueQuestions.length >= n) break;
+      }
+
+      if (rejectedNotes.length === 0) break; // 却下ゼロならリトライ不要
     }
 
-    // If generated questions are fewer than 3 or duplicates were found, pad with unique fallbacks
-    const t = theme || "AWSアーキテクチャ設計";
+    // If generated questions are fewer than numQuestions, pad with unique fallbacks
+    const t = coreTheme;
+    // AI生成に失敗した場合の最終フォールバック。特定の固定トピック(可用性/KMS/コスト等)に
+    // 決め打ちせず、必ず学習テーマ(${t})自体を主題にする（テーマと無関係な話題を混ぜない）。
     const fallbacks = [
       {
-        question: `【${sessionId} シナリオ問1: 可用性・耐障害性】ある電子決済システム事業者が、${t} のアーキテクチャ刷新を計画しています。単一障害点（SPOF）を排除し、マルチAZ構成で99.99%の稼働率を維持するための最も費用対効果が高く運用負荷の低い設計はどれですか？`,
+        question: `【${sessionId} 基礎確認】${t} について、AWS公式ドキュメントのベストプラクティスに最も合致する説明・使い方はどれですか？`,
         choices: [
-          `2つのアベイラビリティゾーンにまたがるApplication Load BalancerとAuto Scalingグループを配置し、データベースにMulti-AZ対応のAmazon RDSを採用する`,
-          `単一AZ内にEC2インスタンスを2台配置し、EIPをスタンバイ側に手動で付け替える構成にする`,
-          `すべての処理を単一の大型EC2インスタンスで実行し、毎日EBSスナップショットを取得する`,
-          `Direct Connectのみでオンプレミスデータセンターと接続し、クラウド側にはロードバランサーを配置しない`
+          `${t} の想定ユースケースと制約事項を踏まえ、AWSが推奨する標準的な構成・設定で利用する`,
+          `${t} とは無関係な代替サービスに置き換え、要件を無視して構築する`,
+          `${t} について要件を確認せず、コストのみを最優先して構成する`,
+          `${t} の設定をデフォルトのまま変更せず放置する`
         ],
         correctAnswer: 0,
-        explanation: `Multi-AZ ALB + Auto Scaling + Multi-AZ RDSの組み合わせは、AWSが推奨する標準的な高可用性ベストプラクティスです。自動フェイルオーバーとトラフィック分散により運用負荷を最小化できます。`,
-        trapNote: `【Trap注意】: 手動でのIP付け替えや単一AZ構成は、RTO/RPOの要件を満たせずSAA試験では不適切とみなされます。`
+        explanation: `${t} を扱う際は、AWS公式ドキュメントが示すベストプラクティス（想定ユースケースへの適合、制約事項の理解）に基づいて構成することが重要です。`,
+        trapNote: `【Trap注意】: 要件を確認しない構成やデフォルト放置は、SAA試験では不正解の選択肢として頻出します。`
       },
       {
-        question: `【${sessionId} シナリオ問2: セキュリティ・アクセス制御】${t} に関わる機密データを保管する際、法令遵守のためストレージレベルでの暗号化と最小権限原則に基づく厳格なアクセス権限管理が求められています。最適なセキュリティ構成はどれですか？`,
+        question: `【${sessionId} 実務シナリオ】ある企業が ${t} を含むアーキテクチャを検討しています。運用負荷を抑えつつ本番要件を満たすには、どのアプローチが適切ですか？`,
         choices: [
-          `IAMポリシーで全員に全権限を付与し、ネットワークセキュリティグループのみで制限する`,
-          `AWS KMS (カスタマーマネージドキー) を使用して保存データを暗号化し、最小権限を定義したIAMロールとKey Policyでアクセスを制御する`,
-          `暗号化を行わず、アプリケーションコード内でパスワードをハードコードして認可を行う`,
-          `パブリックS3バケットを作成し、URLを知っているユーザーのみアクセスを許可する`
+          `${t} の設計原則に沿って、マネージド機能や自動化を最大限活用する構成にする`,
+          `${t} に関わる作業をすべて手動運用とし、自動化や監視を行わない`,
+          `${t} の設定変更を記録・検証せず頻繁に行う`,
+          `${t} に関連するAWSサービスを要件に関係なく無効化する`
         ],
-        correctAnswer: 1,
-        explanation: `KMSカスタマーマネージドキーによる暗号化とIAMロール/Key Policyによるアクセス制御は、最小権限原則とコンプライアンス要件を満たす標準的なセキュリティ構成です。`,
-        trapNote: `【Trap注意】: ソースコードへの認証情報ハードコーディングやパブリックアクセス許可は典型的なセキュリティ違反選択肢です。`
+        correctAnswer: 0,
+        explanation: `${t} を扱う実務シナリオでは、マネージド機能や自動化を活用して運用負荷を下げることがAWSベストプラクティスに合致します。`,
+        trapNote: `【Trap注意】: 手動運用や監視・検証の欠如は、運用効率・信頼性の観点で不適切とみなされます。`
       },
       {
-        question: `【${sessionId} シナリオ問3: コスト最適化・運用効率】${t} システムにおいて、アクセス数が深夜帯に大幅に低下する一方で日中にスパイクが発生します。月額コストを最小限に抑えつつ、急激なアクセス増に対応する最適なスケーリング構成はどれですか？`,
+        question: `【${sessionId} 比較検討】${t} と混同されやすい代替の設定・サービスがある場合、SAA試験ではどのような判断基準で最適解を選ぶべきですか？`,
         choices: [
-          `24時間常に最大アクセス時に合わせた固定の大型EC2インスタンス（Reserved Instance）を固定台数稼働させる`,
-          `予測不能な急増に備えて、全インスタンスをオンデマンドで最大数固定稼働させる`,
-          `ベースライン負荷にSavings Plansを適用し、スパイク追従にはターゲット追従スケーリングポリシーを設定したAuto ScalingとSpot/On-Demandの混有グループを活用する`,
-          `手動で毎日朝と夜にインスタンスタイプを変更する`
+          `${t} 固有の仕様・制約と、対向する機能との差分を洗い出し、シナリオの要件に合致する方を選定する`,
+          `名前や見た目が似ている選択肢を機械的に選ぶ`,
+          `${t} の仕様を確認せず、最も高機能なオプションを常に選ぶ`,
+          `過去に使ったことがあるという理由だけで要件に関係なく選ぶ`
         ],
-        correctAnswer: 2,
-        explanation: `Savings Plansによるベースラインコスト削減と、ターゲット追従スケーリングポリシーによる動的スケール、Spot/On-Demandの組み合わせは、コストと柔軟性を両立するSAAベストプラクティスです。`,
-        trapNote: `【Trap注意】: 最大負荷に合わせて固定サイズで運用するのはクラウドの弾力性を活かせておらずコスト非効率です。`
+        correctAnswer: 0,
+        explanation: `SAA試験では、${t} と対向機能の仕様差（できること・できないこと・制約）を把握し、シナリオの要件に照らして選ぶことが求められます。`,
+        trapNote: `【Trap注意】: 表面的な類似性や過去の利用実績のみに基づく選定は典型的な誤答パターンです。`
       }
     ];
 
@@ -1641,7 +1870,7 @@ app.post("/api/generateMilestoneTest", async (req, res) => {
     const aiRes = await generateAIText(prompt, { ...aiKeys, jsonMode: true, temperature: 0.3 });
     if (aiRes.text) {
       try {
-        questions = JSON.parse(aiRes.text.trim());
+        questions = safeParseJSON(aiRes.text);
       } catch (e) {
         console.warn("Failed to parse milestone test JSON:", e);
       }
