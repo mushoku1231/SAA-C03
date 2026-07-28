@@ -1,0 +1,51 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "dev: サーバー起動 (port 3000)",
+            "type": "npm",
+            "script": "dev",
+            "isBackground": true,
+            "problemMatcher": {
+                "pattern": {
+                    "regexp": "^$file$line$column$code$message"
+                },
+                "background": {
+                    "activeOnStart": true,
+                    "beginsPattern": ".*",
+                    "endsPattern": "Server running on http://localhost:\\d+"
+                }
+            },
+            "presentation": {
+                "reveal": "always",
+                "panel": "dedicated"
+            }
+        },
+        {
+            "label": "lint: 型チェック (tsc --noEmit)",
+            "type": "npm",
+            "script": "lint",
+            "problemMatcher": ["$tsc"],
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            }
+        },
+        {
+            "label": "test: ユニットテスト",
+            "type": "shell",
+            "command": "npx tsx test/knowledge.test.ts",
+            "problemMatcher": [],
+            "group": {
+                "kind": "test",
+                "isDefault": true
+            }
+        },
+        {
+            "label": "build: 本番バンドル",
+            "type": "npm",
+            "script": "build",
+            "problemMatcher": ["$tsc"]
+        }
+    ]
+}

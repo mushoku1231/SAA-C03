@@ -110,10 +110,18 @@ fuser -k 3000/tcp   # このコンテナに lsof は無い。fuser で代替
 
 ## VS Code でのデバッグ (人間の開発者向け)
 
-`.vscode/launch.json` に2つの構成を用意済み:
+`.vscode/launch.json` に4つの構成を用意済み（F5 で選択）:
 
-- **「サーバーをデバッグ (server.ts)」** — `node --import tsx server.ts` をVS Codeのデバッガ配下で起動し、`server.ts`（Express APIルート）にブレークポイントを張れる。起動ログの `Server running on http://localhost:3000` を`serverReadyAction`が検知し、自動でChromeデバッグセッションも開始する（フルスタックデバッグがこれ1つで完結）。
-- **「localhost に対して Chrome を起動する」** — 既に `npm run dev` を手動起動済みの時に、Chrome側（React/TSソース）にだけブレークポイントを張りたい場合用。`runtimeExecutable` は `/usr/bin/google-chrome` に固定（本コンテナに実在確認済み）。
+- **「サーバーをデバッグ (server.ts)」** — `node --import tsx server.ts` をVS Codeのデバッガ配下で起動し、`server.ts`（Express APIルート）にブレークポイントを張れる。起動ログの `Server running on http://localhost:3000` を`serverReadyAction`が検知し、自動でブラウザ側のデバッグセッションも開始する（フルスタックデバッグがこれ1つで完結）。`.env` を `envFile` で読み込む。
+- **「ブラウザのみデバッグ (要: npm run dev 済み)」** — 既に `npm run dev` を手動起動済みの時に、ブラウザ側（React/TSXソース）にだけブレークポイントを張りたい場合用。
+- **「テストをデバッグ (knowledge.test.ts)」** — ユニットテストをデバッガ配下で実行する。
+- **「実行中のサーバーにアタッチ (port 9229)」** — `node --inspect --import tsx server.ts` で起動済みのプロセスに後から繋ぐ。
+
+ブラウザ側の構成は `type: "msedge"`（Edge）を使う。**開発機がWindowsの場合Chromeが入っていないことがある**ため、Windows標準で存在するEdgeを既定にしてある。Chromeを使いたい場合は `msedge` → `chrome`、`debugWithEdge` → `debugWithChrome` に変えるだけでよい（`runtimeExecutable` にOS依存の絶対パスは書かない — Linuxコンテナ用の `/usr/bin/google-chrome` はWindowsでは起動に失敗する）。
+
+`.vscode/tasks.json` にもタスクを用意済み: `dev: サーバー起動` / `lint: 型チェック`（既定のビルドタスク = Ctrl+Shift+B）/ `test: ユニットテスト`（既定のテストタスク）/ `build: 本番バンドル`。
+
+`envFile` の指定があるため **`.env` が存在しないとサーバー構成の起動が失敗する**。無ければ `.env.example` をコピーして作る（中身は空のままでも起動する）。
 
 ## Run (human path)
 
@@ -141,6 +149,9 @@ npx tsc --noEmit
 - **`@tailwindcss/oxide-linux-x64-gnu` が見つからない** — npm 9.2.0のoptional dependencies解決バグ。`node_modules`を消してもキャッシュにより再現することがある。`npm install --no-save --include=optional @tailwindcss/oxide-linux-x64-gnu@<version>` で直接インストールするのが最も確実。
 - **`npx playwright install` がNode 18で即座に失敗する** — Playwright CLIは`node --version`を見て `Node.js 20 or higher` を要求し、有無を言わさず終了する。回避策は最新版を使わず `playwright@1.48.0` のようにNode18対応版をピン留めしてインストールすること（`engines`が`>=18`のバージョンを`npm view playwright@<ver> engines`で確認できる）。
 - **`lsof` が入っていない** — ポート占有プロセスの特定・終了には `fuser -k 3000/tcp` か `ss -ltnp` を使う。
+- **Windows開発機では `fuser`/`ss`/`lsof` がどれも無い** — ポート3000を掴んでいるプロセスは
+  `netstat -ano | findstr :3000` でPIDを調べ、`taskkill /PID <pid> /F` で終了する
+  （PowerShellなら `Get-NetTCPConnection -LocalPort 3000` → `Stop-Process -Id <pid> -Force`）。
 - **`npm run dev` は`&`でバックグラウンド化しても`$!`はnpmラッパーのPID** — SIGTERMがサーバー本体まで届かないことがある。エージェントからは `node --import tsx server.ts` を直接バックグラウンド起動する方が、停止時の制御がしやすい（`fuser -k 3000/tcp`で確実に止められる）。
 - **`GEMINI_API_KEY` 未設定でも画面表示・タイマー・ローカルDBは全部動く** — AI生成/精錬系のAPI呼び出し(`/api/generateKnowledge`等)を叩かない限りエラーにならない。UIのスモークテストに鍵は不要。
 
