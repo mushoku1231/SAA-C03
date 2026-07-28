@@ -16,6 +16,14 @@ export interface KnowledgeItem {
   embedding: number[];
   stats: {
     attempts: number;
+    /**
+     * Raw numerators kept by the server so repeated attempts do not accumulate
+     * rounding error. `correctRate` / `avgTimeSec` are derived from these and
+     * are what the UI displays. Optional: documents written before this was
+     * introduced only carry the derived values.
+     */
+    correctCount?: number;
+    totalTimeSec?: number;
     correctRate: number;
     avgTimeSec: number;
     lastAsked: string;
@@ -45,21 +53,34 @@ export interface TagDefinition {
   description: string;
 }
 
+/**
+ * Display labels for the T01-T14 tags.
+ *
+ * These are labels only -- filtering is done on `SessionMeta.tag`, so the label
+ * must describe whatever `THEME_TEMPLATES` in `src/data/curriculumData.ts`
+ * actually assigns to that tag. That file (and the matching `themes` table in
+ * `server.ts`) is the source of truth; keep this list in step with it.
+ *
+ * T04-T11 and T13 previously described a completely different taxonomy here
+ * than the one the sessions were generated from -- e.g. "T05: Route53 / CDN"
+ * while every T05 session is RDS/DynamoDB -- so filtering by tag returned
+ * sessions unrelated to the label the user picked.
+ */
 export const SAA_TAGS: TagDefinition[] = [
-  { id: "T01", name: "EC2/ASG/ELB", description: "コンピューティング基盤 & 負荷分散" },
-  { id: "T02", name: "S3系 (EFS/FSx含む)", description: "ストレージ & ライフサイクル" },
-  { id: "T03", name: "VPC基礎", description: "Subnet/SG/NACL/Endpoints" },
-  { id: "T04", name: "VPC応用", description: "Peering/TGW/VPN/DX" },
-  { id: "T05", name: "Route53 / CDN", description: "DNS/CloudFront/Global Accelerator" },
-  { id: "T06", name: "IAM/KMS/認証", description: "SCP/Cognito/WAF/GuardDuty" },
-  { id: "T07", name: "DB (RDS/Aurora/DynamoDB)", description: "リレーショナル & NoSQL DB" },
-  { id: "T08", name: "サーバーレス", description: "Lambda/API Gateway/Step Functions" },
-  { id: "T09", name: "コンテナ", description: "ECS/EKS/Fargate/App Runner" },
-  { id: "T10", name: "モニタリング", description: "CloudWatch/CloudTrail/Config" },
-  { id: "T11", name: "災害対策 / DR", description: "Multi-Region / Pilot Light" },
-  { id: "T12", name: "コスト最適化", description: "Savings Plans / Spot / Budgets" },
-  { id: "T13", name: "ハイブリッド / 移行", description: "DMS/DataSync/Snowball" },
-  { id: "T14", name: "Well-Architected", description: "5つの柱 & 総合判断" }
+  { id: "T01", name: "EC2 / EBS / Auto Scaling", description: "インスタンス選定・EBS・ASG・AMI・EFS" },
+  { id: "T02", name: "S3", description: "アクセス制御・ストレージクラス・ライフサイクル・レプリケーション" },
+  { id: "T03", name: "VPC基礎", description: "Subnet/CIDR・IGW/NAT・SG・NACL・VPC Endpoint" },
+  { id: "T04", name: "IAM / Organizations", description: "ポリシー評価論理・SCP・ロール・クロスアカウント" },
+  { id: "T05", name: "DB (RDS/Aurora/DynamoDB)", description: "Multi-AZ・リードレプリカ・DynamoDB・ElastiCache" },
+  { id: "T06", name: "CDN / DNS", description: "CloudFront・Route 53・Global Accelerator・API Gateway" },
+  { id: "T07", name: "サーバーレス / コンテナ", description: "Lambda・ECS Fargate・Step Functions・SQS" },
+  { id: "T08", name: "メッセージング / ストリーミング", description: "Kinesis・SNS・EventBridge・MSK・Glue" },
+  { id: "T09", name: "分析 / データ基盤", description: "Athena・Redshift・OpenSearch・EMR・QuickSight" },
+  { id: "T10", name: "セキュリティ / 暗号化", description: "KMS・Secrets Manager・WAF・Shield・GuardDuty" },
+  { id: "T11", name: "監査 / 運用監視", description: "CloudTrail・CloudWatch・Config・Systems Manager" },
+  { id: "T12", name: "コスト最適化", description: "Cost Explorer・Savings Plans・RI・Storage Gateway・Glacier" },
+  { id: "T13", name: "IaC / デプロイ", description: "CloudFormation・CDK・Service Catalog・Elastic Beanstalk" },
+  { id: "T14", name: "Well-Architected / DR / ハイブリッド", description: "5つの柱・RTO/RPO・Direct Connect/VPN・Control Tower" }
 ];
 
 export interface UserProgress {

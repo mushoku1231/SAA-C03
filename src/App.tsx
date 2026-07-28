@@ -58,6 +58,7 @@ import {
   Shuffle
 } from "lucide-react";
 import { KnowledgeItem, SAA_TAGS, DOMAIN_INFO, UserProgress, StudyLog, DailyQueueData, SessionQueueItem, SessionGuide, ManageTab } from "./types";
+import { toJstDateString, todayJst } from "./shared/date";
 import { ALL_250_SESSIONS, SessionMeta } from "./data/curriculumData";
 import { MarkdownContent } from "./components/MarkdownContent";
 import { Header } from "./components/Header";
@@ -82,26 +83,44 @@ interface UserProfile {
   isLoggedIn: boolean;
 }
 
-const PRESET_USERS: UserProfile[] = [
-  {
-    uid: "user-saa-main",
-    email: "saa-main@example.com",
-    displayName: "SAA合格目指すエンジニア",
-    isLoggedIn: true,
-  },
-  {
-    uid: "user-saa-dev",
-    email: "dev-tester@example.com",
-    displayName: "検証用開発アカウント A",
-    isLoggedIn: true,
-  },
-  {
-    uid: "user-saa-sub",
-    email: "sub-student@example.com",
-    displayName: "別ドメイン学習アカウント B",
-    isLoggedIn: true,
-  },
-];
+/**
+ * The app is single-user. There used to be a PRESET_USERS array with a switcher
+ * in the header, but the localStorage backup keys were not scoped by uid, so
+ * switching accounts auto-imported one account's data into another. Pinning the
+ * identity removes that path entirely rather than papering over it.
+ */
+// 15-Min Timer Phase Durations (in seconds). Module scope so the object is not
+// rebuilt on every render (the timer re-renders once a second).
+const PHASE_DURATIONS = {
+  "3min_review": 180,
+  "7min_study": 420,
+  "5min_check": 300,
+} as const;
+
+/** Phases in the order the 15-minute cycle runs them. */
+const PHASE_ORDER = ["3min_review", "7min_study", "5min_check"] as const;
+
+/**
+ * Seconds actually spent in the cycle so far: the phases already finished, plus
+ * however far into the current phase the timer has run.
+ *
+ * This used to be `900 - secondsLeft`, mixing the whole cycle's length with the
+ * *current phase's* remaining seconds -- so saving during the 3-minute review
+ * phase without having started it recorded 720 seconds of study.
+ */
+function elapsedCycleSeconds(phase: keyof typeof PHASE_DURATIONS, secondsLeft: number): number {
+  const idx = PHASE_ORDER.indexOf(phase);
+  const before = PHASE_ORDER.slice(0, Math.max(idx, 0)).reduce((sum, p) => sum + PHASE_DURATIONS[p], 0);
+  const inCurrent = PHASE_DURATIONS[phase] - secondsLeft;
+  return Math.max(0, before + inCurrent);
+}
+
+const CURRENT_USER: UserProfile = {
+  uid: "user-saa-main",
+  email: "saa-main@example.com",
+  displayName: "SAA合格目指すエンジニア",
+  isLoggedIn: true,
+};
 
 export default function App() {
   // Helper to retrieve saved mainMode from localStorage or URL Hash
@@ -195,8 +214,7 @@ export default function App() {
   };
   
   // Auth State
-  const [currentUser, setCurrentUser] = useState<UserProfile>(PRESET_USERS[0]);
-  const [showAuthDropdown, setShowAuthDropdown] = useState<boolean>(false);
+  const currentUser = CURRENT_USER;
   const [authNotification, setAuthNotification] = useState<string | null>(null);
 
   // Knowledge Base State
@@ -234,7 +252,7 @@ export default function App() {
   // Export 1: Complete JSON Export
   const handleExportJSON = (itemsToExport: KnowledgeItem[]) => {
     const dataStr = JSON.stringify(itemsToExport, null, 2);
-    downloadFile(`SAA-C03_Knowledge_v2_${new Date().toISOString().slice(0, 10)}.json`, dataStr, "application/json");
+    downloadFile(`SAA-C03_Knowledge_v2_${todayJst()}.json`, dataStr, "application/json");
     setExportNotification(`JSONエクスポート完了: ${itemsToExport.length}件のナレッジを出力しました`);
     setTimeout(() => setExportNotification(null), 3500);
   };
@@ -254,7 +272,7 @@ export default function App() {
     ]);
 
     const csvContent = "\uFEFF" + [headers.join(","), ...rows.map((r) => r.join(","))].join("\n");
-    downloadFile(`SAA-C03_Knowledge_${new Date().toISOString().slice(0, 10)}.csv`, csvContent, "text/csv;charset=utf-8;");
+    downloadFile(`SAA-C03_Knowledge_${todayJst()}.csv`, csvContent, "text/csv;charset=utf-8;");
     setExportNotification(`CSVエクスポート完了: ${itemsToExport.length}件を出力しました（BOM付き文字化け対策済）`);
     setTimeout(() => setExportNotification(null), 3500);
   };
@@ -272,7 +290,7 @@ export default function App() {
     });
 
     const tsvContent = rows.join("\n");
-    downloadFile(`Anki_SAA-C03_Cards_${new Date().toISOString().slice(0, 10)}.txt`, tsvContent, "text/plain;charset=utf-8;");
+    downloadFile(`Anki_SAA-C03_Cards_${todayJst()}.txt`, tsvContent, "text/plain;charset=utf-8;");
     setExportNotification(`Anki用TSVエクスポート完了: ${itemsToExport.length}カードを作成しました`);
     setTimeout(() => setExportNotification(null), 3500);
   };
@@ -395,8 +413,13 @@ export default function App() {
   // 15分サイクル自動化: 今日のキュー先頭にある未完了「復習」項目を復習対象として自動選出
   // 本日すでに復習ブロック(全復習項目の消化)を完了しているか（サーバー進捗ログで判定）
   const reviewAlreadyDoneToday = useMemo(() => {
-    const todayStr = new Date().toISOString().slice(0, 10);
-    return recentStudyLogs.some((log) => log.phase === "review_block_completed" && log.timestamp.slice(0, 10) === todayStr);
+    // Must use the same JST boundary as the server's queueDate. Slicing the UTC
+    // timestamp made 00:00-09:00 JST count as the previous day, so the review
+    // phase was hidden for the whole morning.
+    const todayStr = todayJst();
+    return recentStudyLogs.some(
+      (log) => log.phase === "review_block_completed" && toJstDateString(log.timestamp) === todayStr
+    );
   }, [recentStudyLogs]);
 
   const reviewTargetItem = useMemo(() => {
@@ -797,12 +820,6 @@ export default function App() {
     setMilestoneSubmitted(true);
   };
 
-  // 15-Min Timer Phase Durations (in seconds)
-  const PHASE_DURATIONS = {
-    "3min_review": 180,
-    "7min_study": 420,
-    "5min_check": 300,
-  };
 
   // Fetch Progress & Study Logs (with LocalStorage Auto-Backup & Auto-Restore)
   const fetchUserProgress = async () => {
@@ -1122,7 +1139,7 @@ export default function App() {
     e.preventDefault();
     setSavingProgress(true);
     try {
-      const spentTotal = 900 - secondsLeft;
+      const spentTotal = elapsedCycleSeconds(timerPhase, secondsLeft);
       const res = await fetch("/api/saveProgress", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1131,7 +1148,8 @@ export default function App() {
           sessionId: activeSessionId,
           status: saveStatusVal,
           confidence: saveConfidence,
-          timeSpentSec: spentTotal > 0 ? spentTotal : 900,
+          // No `|| 900` fallback: 0 seconds means 0 seconds.
+          timeSpentSec: spentTotal,
           phase: "session_completed",
           notes: saveNotes,
         }),
@@ -1152,49 +1170,6 @@ export default function App() {
     } finally {
       setSavingProgress(false);
     }
-  };
-
-  // Switch User Profile & Reset All User-Specific Local States
-  const handleSwitchUser = (user: UserProfile) => {
-    setCurrentUser(user);
-    setShowAuthDropdown(false);
-
-    // 1. 生成下書きフォーム・保存ステートの初期化
-    setGenDraft(null);
-    setSaveStatus(null);
-
-    // 2. 問題解答・精錬テスト・選択アイテムの初期化
-    setActiveSolveItem(null);
-    setUserChoice(null);
-    setChoiceReasonNote("");
-    setRefineResult(null);
-    setRefining(false);
-
-    // 3. ミルストーンテスト進行状況の初期化
-    setActiveMilestone(null);
-    setMilestoneTestData(null);
-    setMilestoneAnswers({});
-    setMilestoneSubmitted(false);
-    setMilestoneScore(null);
-
-    // 4. タイマー・保存モーダル・メモの初期化
-    setTimerRunning(false);
-    setTimerPhase("3min_review");
-    setSecondsLeft(180);
-    setShowProgressSaveModal(false);
-    setSaveNotes("");
-
-    // 4b. 15分サイクル自動化の状態初期化
-    setReviewGuideData(null);
-    setReviewWordsRevealed(false);
-    chainOnProgressModalCloseRef.current = false;
-    lastReviewSessionKeyRef.current = "";
-
-    // 5. アコーディオン表示・検索展開状態の初期化
-    setExpandedAnswers({});
-
-    setAuthNotification(`アカウント「${user.displayName}」(${user.uid})に切り替え、すべての作業状態をリセットしました`);
-    setTimeout(() => setAuthNotification(null), 3500);
   };
 
   // Fetch / Search Knowledge Items (With LocalStorage auto-backup & auto-restore)
@@ -1414,7 +1389,7 @@ export default function App() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `saa_c03_knowledge_backup_${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = `saa_c03_knowledge_backup_${todayJst()}.json`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -1459,10 +1434,6 @@ export default function App() {
       {/* Header Bar Component */}
       <Header
         currentUser={currentUser}
-        presetUsers={PRESET_USERS}
-        showAuthDropdown={showAuthDropdown}
-        setShowAuthDropdown={setShowAuthDropdown}
-        onSwitchUser={handleSwitchUser}
         authNotification={authNotification}
         onExportData={handleExportAllData}
         onImportData={handleImportAllData}
@@ -1692,31 +1663,33 @@ export default function App() {
           </div>
         )}
 
-        {/* Banner: 5 Step Loop Explanation */}
-        <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 flex flex-wrap gap-4 items-center justify-between shadow-inner">
-          <div className="flex items-center gap-3">
-            <Sparkles className="w-5 h-5 text-amber-400 shrink-0" />
-            <div className="text-xs text-slate-300">
-              <span className="font-semibold text-white">ナレッジ蓄積の5ステップ実装確認: </span>
-              <span className="text-blue-400 font-mono">1.生成</span> ➔{" "}
-              <span className="text-indigo-400 font-mono">2.Embedding化</span> ➔{" "}
-              <span className="text-emerald-400 font-mono">3.重複チェック</span> ➔{" "}
-              <span className="text-amber-400 font-mono">4.保存</span> ➔{" "}
-              <span className="text-purple-400 font-mono">5.精錬</span>
+        {/* Banner: 5 Step Loop Explanation (管理モード専用) */}
+        {mainMode === "manage" && (
+          <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 flex flex-wrap gap-4 items-center justify-between shadow-inner">
+            <div className="flex items-center gap-3">
+              <Sparkles className="w-5 h-5 text-amber-400 shrink-0" />
+              <div className="text-xs text-slate-300">
+                <span className="font-semibold text-white">ナレッジ蓄積の5ステップ実装確認: </span>
+                <span className="text-blue-400 font-mono">1.生成</span> ➔{" "}
+                <span className="text-indigo-400 font-mono">2.Embedding化</span> ➔{" "}
+                <span className="text-emerald-400 font-mono">3.重複チェック</span> ➔{" "}
+                <span className="text-amber-400 font-mono">4.保存</span> ➔{" "}
+                <span className="text-purple-400 font-mono">5.精錬</span>
+              </div>
+            </div>
+            <div className="flex items-center gap-4 text-xs">
+              <div className="bg-slate-800 px-3 py-1 rounded-lg border border-slate-700">
+                総蓄積数: <span className="font-bold text-blue-400 font-mono text-sm">{totalItems}問</span>
+              </div>
+              <div className="bg-slate-800 px-3 py-1 rounded-lg border border-slate-700">
+                平均正答率: <span className="font-bold text-emerald-400 font-mono text-sm">{avgRate}%</span>
+              </div>
             </div>
           </div>
-          <div className="flex items-center gap-4 text-xs">
-            <div className="bg-slate-800 px-3 py-1 rounded-lg border border-slate-700">
-              総蓄積数: <span className="font-bold text-blue-400 font-mono text-sm">{totalItems}問</span>
-            </div>
-            <div className="bg-slate-800 px-3 py-1 rounded-lg border border-slate-700">
-              平均正答率: <span className="font-bold text-emerald-400 font-mono text-sm">{avgRate}%</span>
-            </div>
-          </div>
-        </div>
+        )}
 
         {/* TAB 1: KNOWLEDGE EXPLORER */}
-        {activeTab === "explorer" && (
+        {mainMode === "manage" && activeTab === "explorer" && (
           <div className="space-y-6">
             {/* Search & Filters */}
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-4 shadow-lg">
@@ -2144,7 +2117,7 @@ export default function App() {
         )}
 
         {/* TAB 2: GENERATE & SAVE */}
-        {activeTab === "generate" && (
+        {mainMode === "manage" && activeTab === "generate" && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             {/* Left Form */}
             <div className="lg:col-span-5 bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-5 shadow-lg">
@@ -2362,7 +2335,7 @@ export default function App() {
         )}
 
         {/* TAB 3: SOLVE & REFINE TEST */}
-        {activeTab === "solve" && (
+        {mainMode === "manage" && activeTab === "solve" && (
           <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-6 shadow-lg">
             <div className="border-b border-slate-800 pb-4 flex flex-wrap items-center justify-between gap-3">
               <div>
@@ -2673,7 +2646,7 @@ export default function App() {
         )}
 
         {/* TAB 4: DEDUPLICATION SIMULATOR */}
-        {activeTab === "dedup" && (
+        {mainMode === "manage" && activeTab === "dedup" && (
           <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-6 shadow-lg">
             <div className="border-b border-slate-800 pb-4">
               <h2 className="font-bold text-base text-white flex items-center gap-2">
@@ -2769,7 +2742,7 @@ export default function App() {
         )}
 
         {/* TAB 5: WEAKNESS ANALYTICS */}
-        {activeTab === "analytics" && (
+        {mainMode === "manage" && activeTab === "analytics" && (
           <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-6 shadow-lg">
             <div className="border-b border-slate-800 pb-4">
               <h2 className="font-bold text-base text-white flex items-center gap-2">

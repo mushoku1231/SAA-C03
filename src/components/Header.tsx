@@ -1,5 +1,5 @@
 import React, { useRef } from "react";
-import { Zap, ShieldCheck, ChevronDown, UserCheck, Download, Upload, Cpu } from "lucide-react";
+import { Zap, ShieldCheck, Download, Upload, Cpu } from "lucide-react";
 
 export interface UserProfile {
   uid: string;
@@ -11,10 +11,6 @@ export interface UserProfile {
 
 interface HeaderProps {
   currentUser: UserProfile;
-  presetUsers: UserProfile[];
-  showAuthDropdown: boolean;
-  setShowAuthDropdown: React.Dispatch<React.SetStateAction<boolean>>;
-  onSwitchUser: (user: UserProfile) => void;
   authNotification: string | null;
   onExportData?: () => void;
   onImportData?: (file: File) => void;
@@ -23,10 +19,6 @@ interface HeaderProps {
 
 export function Header({
   currentUser,
-  presetUsers,
-  showAuthDropdown,
-  setShowAuthDropdown,
-  onSwitchUser,
   authNotification,
   onExportData,
   onImportData,
@@ -108,50 +100,17 @@ export function Header({
             </>
           )}
 
-          <div className="relative">
-            <button
-              onClick={() => setShowAuthDropdown(!showAuthDropdown)}
-              className="flex items-center gap-2 bg-slate-950 hover:bg-slate-800 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200 transition"
-            >
-              <div className="w-6 h-6 rounded-full bg-indigo-600 flex items-center justify-center font-bold text-[11px] text-white">
-                {currentUser.displayName.charAt(0)}
-              </div>
-              <span className="font-semibold max-w-[100px] sm:max-w-[140px] truncate">
-                {currentUser.displayName}
-              </span>
-              <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
-            </button>
-
-            {showAuthDropdown && (
-              <div className="absolute right-0 mt-2 w-64 bg-slate-900 border border-slate-800 rounded-xl shadow-2xl p-2 z-50 text-xs space-y-1">
-                <div className="px-3 py-1.5 text-[10px] font-bold text-slate-400 border-b border-slate-800">
-                  アカウント切り替え (Multi-User Switcher)
-                </div>
-                {presetUsers.map((u) => (
-                  <button
-                    key={u.uid}
-                    onClick={() => onSwitchUser(u)}
-                    className={`w-full text-left p-2 rounded-lg flex items-center justify-between transition ${
-                      u.uid === currentUser.uid
-                        ? "bg-indigo-600/20 text-indigo-300 font-bold border border-indigo-500/30"
-                        : "text-slate-300 hover:bg-slate-800"
-                    }`}
-                  >
-                    <div className="truncate pr-2">
-                      <div className="truncate font-medium">{u.displayName}</div>
-                      <div className="text-[10px] text-slate-500 truncate">{u.email}</div>
-                    </div>
-                    {u.uid === currentUser.uid && (
-                      <UserCheck className="w-4 h-4 text-indigo-400 shrink-0" />
-                    )}
-                  </button>
-                ))}
-                <div className="px-3 pt-2 mt-1 border-t border-slate-800 text-[10px] text-slate-500 space-y-0.5">
-                  <div className="truncate">{currentUser.email}</div>
-                  <div className="truncate font-mono">users/{currentUser.uid}</div>
-                </div>
-              </div>
-            )}
+          {/* Single-user app: an identity badge, not a switcher. */}
+          <div
+            className="flex items-center gap-2 bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200"
+            title={`${currentUser.email} / users/${currentUser.uid}`}
+          >
+            <div className="w-6 h-6 rounded-full bg-indigo-600 flex items-center justify-center font-bold text-[11px] text-white">
+              {currentUser.displayName.charAt(0)}
+            </div>
+            <span className="font-semibold max-w-[100px] sm:max-w-[140px] truncate">
+              {currentUser.displayName}
+            </span>
           </div>
         </div>
       </div>

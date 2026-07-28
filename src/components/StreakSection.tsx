@@ -13,6 +13,17 @@ export const StreakSection: React.FC<StreakSectionProps> = ({
   currentUser,
   recentStudyLogs,
 }) => {
+  // `?? 0`, not `|| 0`: a real streak of 0 must be shown as 0. This used to be
+  // `|| 5`, which announced "5日連続!" to someone who had never studied.
+  const streakCount = dailyQueueData?.streakCount ?? 0;
+
+  // Today's review completion. Previously a hard-coded "94.2%" with no
+  // calculation behind it at all.
+  const completedReviews = dailyQueueData?.planInfo?.completedReviewCount ?? 0;
+  const totalReviews = dailyQueueData?.planInfo?.totalReviewCount ?? 0;
+  const reviewRateLabel =
+    totalReviews > 0 ? `${Math.round((completedReviews / totalReviews) * 100)}%` : "—";
+
   return (
     <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 sm:p-5 shadow-xl space-y-4">
       <div className="flex items-center justify-between border-b border-slate-800 pb-3 gap-2">
@@ -33,7 +44,7 @@ export const StreakSection: React.FC<StreakSectionProps> = ({
         {/* Streak Badge */}
         <div className="bg-gradient-to-r from-amber-600 to-orange-600 text-white px-2.5 py-1 sm:px-3 sm:py-1.5 rounded-xl font-bold text-xs flex items-center gap-1 shadow-lg shadow-amber-900/40 shrink-0">
           <Flame className="w-3.5 h-3.5 fill-current" />
-          <span>{dailyQueueData?.streakCount || 5}日連続!</span>
+          <span>{streakCount > 0 ? `${streakCount}日連続!` : "記録なし"}</span>
         </div>
       </div>
 
@@ -89,9 +100,14 @@ export const StreakSection: React.FC<StreakSectionProps> = ({
           </div>
         </div>
         <div className="bg-slate-950 p-2.5 rounded-xl border border-slate-800">
-          <div className="text-slate-400 text-[10px]">復習達成率</div>
+          <div className="text-slate-400 text-[10px]">本日の復習達成率</div>
           <div className="text-base font-bold text-emerald-400 mt-0.5 font-mono">
-            94.2%
+            {reviewRateLabel}
+            {totalReviews > 0 && (
+              <span className="text-[10px] text-slate-500 ml-1 font-normal">
+                ({completedReviews}/{totalReviews})
+              </span>
+            )}
           </div>
         </div>
       </div>

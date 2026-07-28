@@ -22,5 +22,23 @@
     },
     "allowImportingTsExtensions": true,
     "noEmit": true
-  }
+  },
+  // Without these, tsc also pulled in functions/src (which is commonjs +
+  // moduleResolution:node, checked here as ESNext + bundler) and, via allowJs,
+  // the committed build output functions/lib/index.js. `npm run lint` therefore
+  // reported success while `tsc -p functions/tsconfig.json` was failing.
+  // Check the functions package separately with its own tsconfig.
+  "include": [
+    "src",
+    "server.ts",
+    "vite.config.ts",
+    "test"
+  ],
+  "exclude": [
+    "node_modules",
+    "dist",
+    "build",
+    "functions",
+    "data"
+  ]
 }

@@ -1,8 +1,17 @@
+// Must come first: the AI provider keys below are read from process.env at
+// module scope. Without this, `npm run dev` (plain `tsx server.ts`) silently
+// ignores .env while VS Code's launch config -- which sets envFile -- works,
+// making the two ways of starting the server behave differently.
+import "dotenv/config";
+
 import express from "express";
 import path from "path";
 import fs from "fs";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
+import { z } from "zod";
+// Shared with the React client so both sides agree on the day boundary.
+import { toJstDateString, todayJst, recentJstDates } from "./src/shared/date";
 
 const app = express();
 const PORT = 3000;
@@ -31,6 +40,17 @@ const inMemoryLogs: StudyLogDoc[] = [];
 const inMemoryAiModels: Set<string> = new Set(["google/gemma-4-31b-it:free"]);
 const inMemoryDailyQueue: Map<string, { queueDate: string; targetPace: string; items: any[]; generatedAt: string }> = new Map();
 
+const TMP_FILE = DB_FILE + ".tmp";
+const BAK_FILE = DB_FILE + ".bak";
+
+/**
+ * Persist the in-memory stores to disk.
+ *
+ * Writes to a temp file first and then renames it over DB_FILE. rename(2) is
+ * atomic within a filesystem, so a crash mid-write leaves either the previous
+ * file or the new one intact -- never a truncated JSON. The previous file is
+ * kept one generation deep as DB_FILE.bak.
+ */
 function saveToDisk() {
   try {
     ensureDataDir();
@@ -42,13 +62,30 @@ function saveToDisk() {
       dailyQueue: Array.from(inMemoryDailyQueue.entries()),
       savedAt: new Date().toISOString(),
     };
-    fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2), "utf-8");
+    fs.writeFileSync(TMP_FILE, JSON.stringify(data, null, 2), "utf-8");
+    if (fs.existsSync(DB_FILE)) {
+      fs.copyFileSync(DB_FILE, BAK_FILE);
+    }
+    fs.renameSync(TMP_FILE, DB_FILE);
   } catch (err) {
     console.error("Failed to persist data to disk:", err);
   }
 }
 
-function loadFromDisk() {
+type LoadResult =
+  | { status: "loaded" }
+  | { status: "empty" }
+  | { status: "corrupt"; error: unknown };
+
+/**
+ * Restore the in-memory stores from disk.
+ *
+ * The three outcomes are kept distinct on purpose: "empty" (no file yet) is the
+ * only one where seeding is safe. A parse failure must NOT be reported as
+ * "empty", or the caller would seed and immediately overwrite the damaged file,
+ * destroying any chance of manual recovery.
+ */
+function loadFromDisk(): LoadResult {
   try {
     ensureDataDir();
     if (fs.existsSync(DB_FILE)) {
@@ -84,12 +121,12 @@ function loadFromDisk() {
         });
       }
       console.log(`Successfully loaded ${inMemoryKnowledge.size} knowledge items, ${inMemoryProgress.size} progress records, and ${inMemoryAiModels.size} AI models from disk.`);
-      return true;
+      return { status: "loaded" };
     }
+    return { status: "empty" };
   } catch (err) {
-    console.error("Failed to load data from disk:", err);
+    return { status: "corrupt", error: err };
   }
-  return false;
 }
 
 // In-memory knowledge store (simulates Firestore collection users/{uid}/knowledge)
@@ -109,6 +146,15 @@ interface KnowledgeDoc {
   embedding: number[];
   stats: {
     attempts: number;
+    /**
+     * Raw numerators. `correctRate` / `avgTimeSec` below are derived from these
+     * for display and sorting; the running update always reads these integers,
+     * never the rounded values, so repeated attempts cannot drift.
+     * Optional because documents written before this change lack them -- see
+     * readStatsNumerators().
+     */
+    correctCount?: number;
+    totalTimeSec?: number;
     correctRate: number;
     avgTimeSec: number;
     lastAsked: string;
@@ -183,6 +229,8 @@ function seedInitialData() {
       embedding: generateDummyEmbedding("S3 Glacier Flexible Retrieval 3-5時間 復元 S022 T02 D2"),
       stats: {
         attempts: 4,
+        correctCount: 1,
+        totalTimeSec: 168,
         correctRate: 0.25,
         avgTimeSec: 42,
         lastAsked: new Date(Date.now() - 3600000 * 5).toISOString(),
@@ -217,6 +265,8 @@ function seedInitialData() {
       embedding: generateDummyEmbedding("KMS 監査ログ CloudTrail SSE-KMS S3 Bucket Key T04 D1"),
       stats: {
         attempts: 5,
+        correctCount: 2,
+        totalTimeSec: 275,
         correctRate: 0.40,
         avgTimeSec: 55,
         lastAsked: new Date(Date.now() - 3600000 * 2).toISOString(),
@@ -251,6 +301,10 @@ function seedInitialData() {
       embedding: generateDummyEmbedding("ALB NLB WAF L7 ロードバランサー T01 D1"),
       stats: {
         attempts: 6,
+        correctCount: 5,
+        totalTimeSec: 168,
+        // 5/6 = 0.8333...; the stored rate is the rounded display value while
+        // correctCount above stays exact.
         correctRate: 0.83,
         avgTimeSec: 28,
         lastAsked: new Date(Date.now() - 3600000 * 12).toISOString(),
@@ -272,10 +326,200 @@ function seedInitialData() {
   });
 }
 
-// Load data from disk on boot, or seed if missing
-if (!loadFromDisk()) {
+// Load data from disk on boot. Seeding is only ever safe when there is no file
+// at all -- a corrupt file is refused rather than overwritten, so the operator
+// can inspect it (and DB_FILE.bak) before anything is lost.
+const loadResult = loadFromDisk();
+if (loadResult.status === "corrupt") {
+  console.error(`\n[FATAL] ${DB_FILE} could not be parsed. Refusing to start so the file is not overwritten.`);
+  console.error(loadResult.error);
+  console.error(`\nRecovery: inspect ${DB_FILE}, or restore the previous generation from ${BAK_FILE}.`);
+  console.error(`If you intend to start fresh, move the file aside manually and restart.\n`);
+  process.exit(1);
+}
+if (loadResult.status === "empty") {
   seedInitialData();
   saveToDisk();
+}
+
+// Safety net: the stores are written after every mutation, but flush once more
+// on shutdown so an in-flight change is not lost to Ctrl-C.
+let shuttingDown = false;
+function flushAndExit(signal: NodeJS.Signals) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`\nReceived ${signal}, flushing data to disk...`);
+  saveToDisk();
+  process.exit(0);
+}
+process.on("SIGINT", flushAndExit);
+process.on("SIGTERM", flushAndExit);
+
+const MCQ_CHOICE_COUNT = 4;
+
+interface ValidatedMCQ {
+  question: string;
+  choices: string[];
+  correctAnswer: number;
+}
+
+/**
+ * Deliberately not a discriminated union: this file compiles with `strict`
+ * off, where narrowing on an `ok: true | false` discriminant does not apply,
+ * so `reason` has to be present on both outcomes.
+ */
+interface MCQValidation {
+  ok: boolean;
+  value: ValidatedMCQ | null;
+  reason: string;
+}
+
+/**
+ * Gate a multiple-choice question coming from an AI response.
+ *
+ * Malformed questions are rejected outright rather than repaired. The previous
+ * `typeof q.correctAnswer === "number" ? q.correctAnswer : 0` quietly turned an
+ * out-of-range or missing answer into "choice 0 is correct", which persists a
+ * question whose recorded answer is wrong -- worse than dropping it, because
+ * the learner is then graded against it and told they were wrong.
+ *
+ * Reasons are Japanese because they are fed back into the retry prompt
+ * alongside the other rejection notes.
+ */
+function validateMCQ(raw: any): MCQValidation {
+  const reject = (reason: string): MCQValidation => ({ ok: false, value: null, reason });
+
+  if (!raw || typeof raw !== "object") {
+    return reject("問題オブジェクトが不正です");
+  }
+  const question = typeof raw.question === "string" ? raw.question.trim() : "";
+  if (!question) {
+    return reject("設問文が空です");
+  }
+  if (!Array.isArray(raw.choices)) {
+    return reject("choices が配列ではありません");
+  }
+  if (raw.choices.length !== MCQ_CHOICE_COUNT) {
+    return reject(`選択肢が${MCQ_CHOICE_COUNT}個ではありません (${raw.choices.length}個)`);
+  }
+  const choices: string[] = [];
+  for (let i = 0; i < raw.choices.length; i++) {
+    const c = raw.choices[i];
+    if (typeof c !== "string" || !c.trim()) {
+      return reject(`選択肢${i + 1}が空または文字列ではありません`);
+    }
+    choices.push(c);
+  }
+  const answer = raw.correctAnswer;
+  if (typeof answer !== "number" || !Number.isInteger(answer)) {
+    return reject(`correctAnswer が整数ではありません (${JSON.stringify(answer)})`);
+  }
+  if (answer < 0 || answer >= choices.length) {
+    return reject(`correctAnswer が範囲外です (${answer}: 0〜${choices.length - 1} が有効)`);
+  }
+  return { ok: true, value: { question, choices, correctAnswer: answer }, reason: "" };
+}
+
+interface StatsNumerators {
+  attempts: number;
+  correctCount: number;
+  totalTimeSec: number;
+}
+
+/**
+ * Read the integer numerators out of a stats block, reconstructing them for
+ * documents written before they were stored. Reconstruction is lossy by
+ * definition (the rate was already rounded to 2dp) but it happens once; from
+ * then on the counts are exact.
+ */
+function readStatsNumerators(stats: any): StatsNumerators {
+  const attempts = stats?.attempts || 0;
+  const correctCount =
+    typeof stats?.correctCount === "number"
+      ? stats.correctCount
+      : Math.round((stats?.correctRate || 0) * attempts);
+  const totalTimeSec =
+    typeof stats?.totalTimeSec === "number"
+      ? stats.totalTimeSec
+      : Math.round((stats?.avgTimeSec || 0) * attempts);
+  return { attempts, correctCount, totalTimeSec };
+}
+
+/**
+ * Fold one attempt into a stats block.
+ *
+ * The previous version recomputed the rate from its own rounded output
+ * (`(oldRate * oldAttempts + isCorrect) / newAttempts`), so error compounded
+ * with every attempt -- enough to flip the `correctRate < 0.5` refine trigger.
+ * Kept pure so it can be unit-tested without a server.
+ */
+function updateStats(
+  prevStats: any,
+  result: { correct: boolean; timeSec?: number; confidence?: string }
+) {
+  const prev = readStatsNumerators(prevStats);
+  const attempts = prev.attempts + 1;
+  const correctCount = prev.correctCount + (result.correct ? 1 : 0);
+  const totalTimeSec = prev.totalTimeSec + (result.timeSec || 0);
+  const confidenceHistory = [...(prevStats?.confidenceHistory || []), result.confidence || "○"].slice(-5);
+
+  return {
+    attempts,
+    correctCount,
+    totalTimeSec,
+    // Derived views, kept on the document so existing readers (the explorer
+    // list, `sort=correctRateAsc`) keep working unchanged.
+    correctRate: Math.round((correctCount / attempts) * 100) / 100,
+    avgTimeSec: Math.round(totalTimeSec / attempts),
+    lastAsked: new Date().toISOString(),
+    confidenceHistory,
+  };
+}
+
+interface HeatmapEntry {
+  date: string;
+  count: number;
+}
+
+/**
+ * Build the activity heatmap and the study streak from real logs only.
+ *
+ * Both numbers used to be fabricated: empty days were filled with
+ * `(i % 7 === 1 || i % 7 === 3 ? (i % 3) + 1 : 0)`, and the "streak" was
+ * `datesSet.size` -- the total number of distinct active days, which never
+ * decreases no matter how long you stop -- falling back to a hard-coded 5 when
+ * there was no history at all. A study tracker that invents progress defeats
+ * its own purpose, so an empty history now renders as empty.
+ *
+ * Kept pure, and takes pre-formatted date strings so the caller owns the
+ * timezone convention.
+ *
+ * @param logDates    one YYYY-MM-DD per log entry (duplicates expected)
+ * @param windowDates the days to render, oldest first, last element = today
+ */
+function computeHeatmapAndStreak(
+  logDates: string[],
+  windowDates: string[]
+): { heatMapData: HeatmapEntry[]; streakCount: number } {
+  const counts: Record<string, number> = {};
+  for (const ds of logDates) {
+    counts[ds] = (counts[ds] || 0) + 1;
+  }
+
+  const heatMapData = windowDates.map((date) => ({ date, count: counts[date] || 0 }));
+
+  // A streak is consecutive days ending today. Today not being studied yet does
+  // not break it, so start from yesterday in that case; two idle days do.
+  let streakCount = 0;
+  let cursor = windowDates.length - 1;
+  if (cursor >= 0 && !counts[windowDates[cursor]]) {
+    cursor--; // today is still open
+  }
+  while (cursor >= 0 && counts[windowDates[cursor]]) {
+    streakCount++;
+    cursor--;
+  }
+  return { heatMapData, streakCount };
 }
 
 function generateDummyEmbedding(text: string): number[] {
@@ -621,6 +865,17 @@ Output JSON only: {"question": "", "choices": ["", "", "", ""], "correctAnswer":
       }
     }
 
+    // A structurally invalid question is treated the same as no question at
+    // all, so it falls through to the well-formed fallback below instead of
+    // being handed to the client for saving.
+    if (problem) {
+      const mcq = validateMCQ(problem);
+      if (!mcq.ok) {
+        console.warn(`Discarding malformed AI question in generateKnowledge: ${mcq.reason}`);
+        problem = null;
+      }
+    }
+
     if (!problem) {
       problem = {
         question: `【演習生成】${topic}に関するSAA-C03シナリオ問題。${domain}要件を満たすアーキテクチャ設計を求めています。`,
@@ -663,6 +918,12 @@ app.post("/api/saveKnowledge", async (req, res) => {
     const { uid = "demo-user", problem, embedding, domain, tags, difficulty, sourceSession } = req.body;
     if (!problem || !embedding) {
       return res.status(400).json({ error: "Missing required fields: problem, embedding" });
+    }
+
+    // Refuse to persist a question whose recorded answer cannot be trusted.
+    const validation = validateMCQ(problem);
+    if (!validation.ok) {
+      return res.status(400).json({ error: `問題の形式が不正なため保存できません: ${validation.reason}` });
     }
 
     // Step 3: Deduplication check with existing items sharing at least one tag
@@ -708,9 +969,9 @@ app.post("/api/saveKnowledge", async (req, res) => {
     const newDoc: KnowledgeDoc = {
       id: knowledgeId,
       uid,
-      question: problem.question,
-      choices: problem.choices || [],
-      correctAnswer: typeof problem.correctAnswer === "number" ? problem.correctAnswer : 0,
+      question: validation.value!.question,
+      choices: validation.value!.choices,
+      correctAnswer: validation.value!.correctAnswer,
       explanation: problem.explanation || "",
       trapNote: problem.trapNote || "",
       domain: domain || problem.domain || "D1",
@@ -720,6 +981,8 @@ app.post("/api/saveKnowledge", async (req, res) => {
       embedding,
       stats: {
         attempts: 0,
+        correctCount: 0,
+        totalTimeSec: 0,
         correctRate: 0.0,
         avgTimeSec: 0,
         lastAsked: new Date().toISOString(),
@@ -854,24 +1117,10 @@ app.post("/api/refineKnowledge", async (req, res) => {
       return res.status(404).json({ error: "Knowledge item not found" });
     }
 
-    const oldAttempts = current.stats.attempts || 0;
-    const oldRate = current.stats.correctRate || 0;
-    const oldAvgTime = current.stats.avgTimeSec || 0;
-    const oldConfHistory = current.stats.confidenceHistory || [];
-
-    const newAttempts = oldAttempts + 1;
-    const isCorrectNum = userResult.correct ? 1 : 0;
-    const newRate = Math.round(((oldRate * oldAttempts + isCorrectNum) / newAttempts) * 100) / 100;
-    const newAvgTime = Math.round((oldAvgTime * oldAttempts + (userResult.timeSec || 0)) / newAttempts);
-    const newConfHistory = [...oldConfHistory, userResult.confidence || "○"].slice(-5);
-
-    const updatedStats = {
-      attempts: newAttempts,
-      correctRate: newRate,
-      avgTimeSec: newAvgTime,
-      lastAsked: new Date().toISOString(),
-      confidenceHistory: newConfHistory,
-    };
+    const updatedStats = updateStats(current.stats, userResult);
+    const newAttempts = updatedStats.attempts;
+    const newRate = updatedStats.correctRate;
+    const newConfHistory = updatedStats.confidenceHistory;
 
     const isConsecutiveUncertain =
       newConfHistory.length >= 2 &&
@@ -1069,7 +1318,7 @@ app.post("/api/generateSessionQueue", async (req, res) => {
       }
     }
 
-    const todayDateStr = new Date(Date.now() + 9 * 3600 * 1000).toISOString().split("T")[0];
+    const todayDateStr = todayJst();
 
     let numNew = 3;
     let numReview = 3;
@@ -1207,31 +1456,15 @@ app.post("/api/generateSessionQueue", async (req, res) => {
     const completedReviewCount = reviewItems.filter((q) => q.isDone).length;
     const totalReviewCount = reviewItems.length;
 
-    // ヒートマップとストリーク算出
+    // ヒートマップとストリーク算出 (実ログのみ。ダミー補完は行わない)
+    // Log timestamps are UTC ISO strings, so they must be converted rather than
+    // sliced -- slicing put 00:00-09:00 JST activity on the previous day.
+    const HEATMAP_DAYS = 60;
     const userLogs = inMemoryLogs.filter((l) => l.uid === uid);
-    const dateCounts: Record<string, number> = {};
-    const datesSet = new Set<string>();
+    const logDates = userLogs.map((l) => toJstDateString(l.timestamp));
+    const windowDates = recentJstDates(HEATMAP_DAYS);
 
-    for (const log of userLogs) {
-      const ds = log.timestamp.split("T")[0];
-      dateCounts[ds] = (dateCounts[ds] || 0) + 1;
-      datesSet.add(ds);
-    }
-
-    const heatMapData: Array<{ date: string; count: number }> = [];
-    const today = new Date();
-    for (let i = 59; i >= 0; i--) {
-      const d = new Date(today);
-      d.setDate(d.getDate() - i);
-      const ds = d.toISOString().split("T")[0];
-      const baseCount = dateCounts[ds] !== undefined ? dateCounts[ds] : (i % 7 === 1 || i % 7 === 3 ? (i % 3) + 1 : 0);
-      heatMapData.push({
-        date: ds,
-        count: baseCount,
-      });
-    }
-
-    const streakCount = datesSet.size > 0 ? datesSet.size : 5;
+    const { heatMapData, streakCount } = computeHeatmapAndStreak(logDates, windowDates);
 
     return res.json({
       targetPace,
@@ -1376,8 +1609,12 @@ async function ensureSessionGuide(params: {
       difficulty: 1,
       sourceSession: sessionId,
       embedding: generateDummyEmbedding(`${theme} ${sessionId} ${tag} ${domain} 解説`),
+      // A guide is not answered, so these counters just track regenerations;
+      // correctCount tracks attempts to keep the derived rate at 1.0.
       stats: {
         attempts: (existingDoc?.stats?.attempts || 0) + 1,
+        correctCount: (existingDoc?.stats?.attempts || 0) + 1,
+        totalTimeSec: 0,
         correctRate: 1.0,
         avgTimeSec: 0,
         lastAsked: nowIso,
@@ -1641,6 +1878,13 @@ ${previousQuestionNotes.length > 0 ? `\n【このセッションで既に出題�
 
       for (const q of generatedQuestions) {
         if (!q || !q.question) continue;
+        // Structural check first: a question with a bad answer index can never
+        // be salvaged by the theme/duplicate filters below.
+        const mcq = validateMCQ(q);
+        if (!mcq.ok) {
+          rejectedNotes.push(`形式不正(${mcq.reason}): ${clip(q.question, 50)}`);
+          continue;
+        }
         const normalizedText = q.question.replace(/\s+/g, "").slice(0, 40);
         if (seenQuestionTexts.has(normalizedText)) {
           rejectedNotes.push(`重複: ${clip(q.question, 60)}`);
@@ -1721,15 +1965,24 @@ ${previousQuestionNotes.length > 0 ? `\n【このセッションで既に出題�
     const savedDocs: KnowledgeDoc[] = [];
 
     uniqueQuestions.slice(0, numQuestions).forEach((q, idx) => {
+      // Everything reaching here has already passed validateMCQ (AI output was
+      // gated in the generation loop, fallbacks are well-formed by
+      // construction). Re-checking keeps a future edit to either path from
+      // silently reintroducing an unanswerable question.
+      const mcq = validateMCQ(q);
+      if (!mcq.ok) {
+        console.warn(`Skipping malformed question for ${sessionId}: ${mcq.reason}`);
+        return;
+      }
       const qId = `Q-2026-${sessionId}-${(idx + 1).toString().padStart(3, "0")}-${Math.floor(Math.random() * 1000)}`;
       const embedText = `${q.question} ${q.explanation} ${sessionId} ${theme} ${tag}`;
       const doc: KnowledgeDoc = {
         id: qId,
         uid,
         type: "problem",
-        question: q.question,
-        choices: q.choices || [],
-        correctAnswer: typeof q.correctAnswer === "number" ? q.correctAnswer : 0,
+        question: mcq.value!.question,
+        choices: mcq.value!.choices,
+        correctAnswer: mcq.value!.correctAnswer,
         explanation: q.explanation || "",
         trapNote: q.trapNote || "",
         domain: (domain as "D1" | "D2" | "D3" | "D4") || "D1",
@@ -1739,6 +1992,8 @@ ${previousQuestionNotes.length > 0 ? `\n【このセッションで既に出題�
         embedding: generateDummyEmbedding(embedText),
         stats: {
           attempts: 0,
+          correctCount: 0,
+          totalTimeSec: 0,
           correctRate: 0,
           avgTimeSec: 0,
           lastAsked: nowIso,
@@ -1803,48 +2058,11 @@ app.delete("/api/deleteSessionQuiz", (req, res) => {
   }
 });
 
-// 8c. POST /api/exportAllData & POST /api/importAllData (進捗・ナレッジの一括バックアップと復元)
-app.get("/api/exportAllData", (req, res) => {
-  try {
-    const data = {
-      version: 1,
-      exportedAt: new Date().toISOString(),
-      knowledge: Array.from(inMemoryKnowledge.entries()),
-      progress: Array.from(inMemoryProgress.entries()),
-      logs: inMemoryLogs,
-    };
-    return res.json(data);
-  } catch (error: any) {
-    return res.status(500).json({ error: error.message || "Export failed" });
-  }
-});
-
-app.post("/api/importAllData", (req, res) => {
-  try {
-    const { knowledge, progress, logs } = req.body;
-    if (Array.isArray(knowledge)) {
-      knowledge.forEach(([key, val]: [string, KnowledgeDoc]) => {
-        inMemoryKnowledge.set(key, val);
-      });
-    }
-    if (Array.isArray(progress)) {
-      progress.forEach(([key, val]: [string, UserProgressDoc]) => {
-        inMemoryProgress.set(key, val);
-      });
-    }
-    if (Array.isArray(logs)) {
-      inMemoryLogs.unshift(...logs);
-    }
-    saveToDisk();
-    return res.json({
-      success: true,
-      knowledgeCount: inMemoryKnowledge.size,
-      progressCount: inMemoryProgress.size,
-    });
-  } catch (error: any) {
-    return res.status(500).json({ error: error.message || "Import failed" });
-  }
-});
+// NOTE: /api/exportAllData and /api/importAllData used to be defined here as
+// well. Express matches the first registration, so this earlier pair shadowed
+// the fuller implementations further down -- including the log de-duplication
+// that keeps a re-import from doubling every study log. Only the later pair
+// remains; do not re-add a second registration for these paths.
 
 // 9. POST /api/generateMilestoneTest
 app.post("/api/generateMilestoneTest", async (req, res) => {
@@ -1874,6 +2092,19 @@ app.post("/api/generateMilestoneTest", async (req, res) => {
       } catch (e) {
         console.warn("Failed to parse milestone test JSON:", e);
       }
+    }
+
+    // The milestone test is answered immediately in the browser, so a bad
+    // answer index here grades the learner against a question that has no
+    // correct choice. Drop malformed entries and fall back if nothing survives.
+    if (Array.isArray(questions)) {
+      questions = questions.filter((q: any) => {
+        const mcq = validateMCQ(q);
+        if (!mcq.ok) {
+          console.warn(`Dropping malformed milestone question (#${milestoneId}): ${mcq.reason}`);
+        }
+        return mcq.ok;
+      });
     }
 
     if (!Array.isArray(questions) || questions.length === 0) {
@@ -1947,43 +2178,59 @@ app.get("/api/exportAllData", (req, res) => {
   }
 });
 
+// Import writes straight into the persistent stores, so the payload shape is
+// checked before anything is touched. Without this, a malformed entry (e.g. a
+// bare string where a [key, value] pair is expected) throws mid-loop and leaves
+// the stores half-updated.
+const ImportEntryTuple = z.tuple([z.string().min(1), z.looseObject({})]);
+const ImportPayloadSchema = z.looseObject({
+  knowledge: z.array(ImportEntryTuple).max(50000).optional(),
+  progress: z.array(ImportEntryTuple).max(50000).optional(),
+  logs: z.array(z.looseObject({ id: z.string().min(1) })).max(200000).optional(),
+  aiModels: z.array(z.string()).max(500).optional(),
+});
+
 app.post("/api/importAllData", (req, res) => {
   try {
-    const { knowledge, progress, logs, aiModels } = req.body;
+    const parsed = ImportPayloadSchema.safeParse(req.body);
+    if (!parsed.success) {
+      const first = parsed.error.issues[0];
+      return res.status(400).json({
+        error: "Invalid backup payload",
+        detail: first ? `${first.path.join(".") || "(root)"}: ${first.message}` : undefined,
+      });
+    }
+    const { knowledge, progress, logs, aiModels } = parsed.data;
     let kCount = 0;
     let pCount = 0;
 
     if (Array.isArray(knowledge)) {
-      knowledge.forEach(([key, val]: [string, any]) => {
-        if (key && val) {
-          inMemoryKnowledge.set(key, val);
-          kCount++;
-        }
+      knowledge.forEach(([key, val]) => {
+        inMemoryKnowledge.set(key, val as unknown as KnowledgeDoc);
+        kCount++;
       });
     }
 
     if (Array.isArray(progress)) {
-      progress.forEach(([key, val]: [string, any]) => {
-        if (key && val) {
-          inMemoryProgress.set(key, val);
-          pCount++;
-        }
+      progress.forEach(([key, val]) => {
+        inMemoryProgress.set(key, val as unknown as UserProgressDoc);
+        pCount++;
       });
     }
 
     if (Array.isArray(logs)) {
       logs.forEach((log) => {
-        if (log && log.id) {
-          if (!inMemoryLogs.some((l) => l.id === log.id)) {
-            inMemoryLogs.unshift(log);
-          }
+        // Skip ids already present so re-importing a backup cannot double the
+        // study history (and with it the heatmap and streak counts).
+        if (!inMemoryLogs.some((l) => l.id === log.id)) {
+          inMemoryLogs.unshift(log as unknown as StudyLogDoc);
         }
       });
     }
 
     if (Array.isArray(aiModels)) {
-      aiModels.forEach((m: string) => {
-        if (m && typeof m === "string" && m.trim()) {
+      aiModels.forEach((m) => {
+        if (m.trim()) {
           inMemoryAiModels.add(m.trim());
         }
       });
