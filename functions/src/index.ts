@@ -11,9 +11,21 @@ import { GoogleGenAI } from "@google/genai";
 
 import { buildSingleSeed, incrementServiceUsage, isTooSimilarScenario } from "./sampler";
 import { checkQuotaAndRateLimit } from "./rateLimiter";
-import { MCQSchema, validateChoiceLength, validateNotLongest, validateSameCategory, shuffleWithAnswer } from "./validators";
+import { MCQSchema, MCQType, validateChoiceLength, validateNotLongest, validateSameCategory, shuffleWithAnswer } from "../../src/shared/validators";
 import { callAIWithBackoff } from "./aiService";
-import { THRESHOLDS } from "./config/thresholds";
+import { THRESHOLDS } from "../../src/shared/thresholds";
+import { cosineSimilarity, checkDeduplication } from "../../src/shared/similarity";
+import {
+  authenticate,
+  allowedOrigins,
+  assertSafeId,
+  knowledgeCollection,
+  knowledgeDoc,
+  questionDoc,
+  progressCollection,
+  progressDoc,
+  studyLogsCollection,
+} from "./auth";
 
 // Firebase Admin 初期化
 if (getApps().length === 0) {
@@ -102,7 +114,7 @@ function applyPass3Critic(text: string): string {
  */
 export const generateKnowledge = onRequest(
   {
-    cors: true,
+    cors: allowedOrigins(),
     timeoutSeconds: 300,
     memory: "1GiB",
   },
@@ -113,7 +125,13 @@ export const generateKnowledge = onRequest(
     }
 
     try {
-      const { topic, domain = "D1", tags = [], difficulty = 2, sourceSession = "S001", uid = "user-saa-main", openRouterKey, openRouterModel } = req.body;
+      // uid comes from the verified token only. Any uid in the body is
+      // ignored -- trusting it was the IDOR.
+      const auth = await authenticate(req, res);
+      if (auth.failed) return;
+      const uid = auth.uid!;
+
+      const { topic, domain = "D1", tags = [], difficulty = 2, sourceSession = "S001", openRouterKey, openRouterModel } = req.body;
 
       // 1. Quota & Rate Limit Check
       const quotaCheck = await checkQuotaAndRateLimit(db, uid);
@@ -124,7 +142,7 @@ export const generateKnowledge = onRequest(
 
       const ai = getGenAIClient();
       const questionId = `Q-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 1000)}`;
-      const questionRef = db.doc(`users/${uid}/questions/${questionId}`);
+      const questionRef = questionDoc(db, uid, questionId);
 
       // Initial status write: drafting
       await questionRef.set({
@@ -135,7 +153,11 @@ export const generateKnowledge = onRequest(
         createdAt: Timestamp.now(),
       });
 
-      let mcqResult: any = null;
+      // Typed rather than `any`: MCQSchema.parse() already guarantees this
+      // shape, and the `any` was what broke the build -- shuffleWithAnswer<T>
+      // inferred T as unknown from an `any` argument, so the resulting
+      // choices could not be mapped as strings.
+      let mcqResult: MCQType | null = null;
       let finalSeed: string = "";
       let requiredService: string = "";
       let attempts = 0;
@@ -352,22 +374,28 @@ Generate a complete 4-choice SAA-C03 exam question in Japanese. Return tool func
 /**
  * 2. POST /saveKnowledge
  */
-export const saveKnowledge = onRequest({ cors: true }, async (req, res) => {
+export const saveKnowledge = onRequest({ cors: allowedOrigins() }, async (req, res) => {
   if (req.method !== "POST") {
     res.status(405).json({ error: "Method Not Allowed" });
     return;
   }
 
   try {
-    const { problem, embedding, uid } = req.body;
+    // uid comes from the verified token only. Any uid in the body is
+    // ignored -- trusting it was the IDOR.
+    const auth = await authenticate(req, res);
+    if (auth.failed) return;
+    const uid = auth.uid!;
 
-    if (!uid || !problem || !embedding) {
-      res.status(400).json({ error: "Missing required fields: uid, problem, embedding" });
+    const { problem, embedding } = req.body;
+
+    if (!problem || !embedding) {
+      res.status(400).json({ error: "Missing required fields: problem, embedding" });
       return;
     }
 
     const tags: string[] = problem.tags || [];
-    const knowledgeRef = db.collection(`users/${uid}/knowledge`);
+    const knowledgeRef = knowledgeCollection(db, uid);
 
     let existingDocs: { id: string; tags?: string[]; embedding?: number[] }[] = [];
     if (tags.length > 0) {
@@ -431,7 +459,7 @@ export const saveKnowledge = onRequest({ cors: true }, async (req, res) => {
       updatedAt: now,
     };
 
-    await db.collection(`users/${uid}/knowledge`).doc(knowledgeId).set(newKnowledge);
+    await knowledgeDoc(db, uid, knowledgeId).set(newKnowledge);
 
     logger.info(`[saveKnowledge] Saved knowledge document successfully: ${knowledgeId} for uid: ${uid}`);
 
@@ -452,14 +480,20 @@ export const saveKnowledge = onRequest({ cors: true }, async (req, res) => {
 /**
  * 3. POST /searchKnowledge
  */
-export const searchKnowledge = onRequest({ cors: true }, async (req, res) => {
+export const searchKnowledge = onRequest({ cors: allowedOrigins() }, async (req, res) => {
   if (req.method !== "POST") {
     res.status(405).json({ error: "Method Not Allowed" });
     return;
   }
 
   try {
-    const { uid, query, filters, topK = 10 } = req.body;
+    // uid comes from the verified token only. Any uid in the body is
+    // ignored -- trusting it was the IDOR.
+    const auth = await authenticate(req, res);
+    if (auth.failed) return;
+    const uid = auth.uid!;
+
+    const { query, filters, topK = 10 } = req.body;
 
     if (!uid) {
       res.status(400).json({ error: "Missing required field: uid" });
@@ -484,7 +518,7 @@ export const searchKnowledge = onRequest({ cors: true }, async (req, res) => {
       }
     }
 
-    const snapshot = await db.collection(`users/${uid}/knowledge`).get();
+    const snapshot = await knowledgeCollection(db, uid).get();
     const items: any[] = [];
 
     snapshot.forEach((doc) => {
@@ -538,21 +572,27 @@ export const searchKnowledge = onRequest({ cors: true }, async (req, res) => {
 /**
  * 4. POST /refineKnowledge
  */
-export const refineKnowledge = onRequest({ cors: true }, async (req, res) => {
+export const refineKnowledge = onRequest({ cors: allowedOrigins() }, async (req, res) => {
   if (req.method !== "POST") {
     res.status(405).json({ error: "Method Not Allowed" });
     return;
   }
 
   try {
-    const { knowledgeId, uid, userResult } = req.body;
+    // uid comes from the verified token only. Any uid in the body is
+    // ignored -- trusting it was the IDOR.
+    const auth = await authenticate(req, res);
+    if (auth.failed) return;
+    const uid = auth.uid!;
 
-    if (!knowledgeId || !uid || !userResult) {
-      res.status(400).json({ error: "Missing required fields: knowledgeId, uid, userResult" });
+    const { knowledgeId, userResult } = req.body;
+
+    if (!knowledgeId || !userResult) {
+      res.status(400).json({ error: "Missing required fields: knowledgeId, userResult" });
       return;
     }
 
-    const docRef = db.doc(`users/${uid}/knowledge/${knowledgeId}`);
+    const docRef = knowledgeDoc(db, uid, knowledgeId);
     const docSnap = await docRef.get();
 
     if (!docSnap.exists) {
@@ -669,17 +709,23 @@ export const refineKnowledge = onRequest({ cors: true }, async (req, res) => {
 /**
  * 5. POST /saveProgress
  */
-export const saveProgress = onRequest({ cors: true }, async (req, res) => {
+export const saveProgress = onRequest({ cors: allowedOrigins() }, async (req, res) => {
   if (req.method !== "POST") {
     res.status(405).json({ error: "Method Not Allowed" });
     return;
   }
 
   try {
-    const { uid, sessionId, status = "done", confidence = "○", timeSpentSec = 900, phase = "completed", notes = "" } = req.body;
+    // uid comes from the verified token only. Any uid in the body is
+    // ignored -- trusting it was the IDOR.
+    const auth = await authenticate(req, res);
+    if (auth.failed) return;
+    const uid = auth.uid!;
 
-    if (!uid || !sessionId) {
-      res.status(400).json({ error: "Missing required fields: uid, sessionId" });
+    const { sessionId, status = "done", confidence = "○", timeSpentSec = 900, phase = "completed", notes = "" } = req.body;
+
+    if (!sessionId) {
+      res.status(400).json({ error: "Missing required field: sessionId" });
       return;
     }
 
@@ -692,7 +738,7 @@ export const saveProgress = onRequest({ cors: true }, async (req, res) => {
     const nextReviewTime = new Date(Date.now() + addDays * 24 * 60 * 60 * 1000);
     const nextReviewTimestamp = Timestamp.fromDate(nextReviewTime);
 
-    const progressRef = db.doc(`users/${uid}/progress/${sessionId}`);
+    const progressRef = progressDoc(db, uid, sessionId);
     const existingSnap = await progressRef.get();
     const existingData = existingSnap.exists ? existingSnap.data() : {};
 
@@ -713,7 +759,7 @@ export const saveProgress = onRequest({ cors: true }, async (req, res) => {
 
     await progressRef.set(progressData, { merge: true });
 
-    await db.collection(`users/${uid}/study_logs`).add({
+    await studyLogsCollection(db, uid).add({
       sessionId,
       status,
       confidence,
@@ -735,27 +781,27 @@ export const saveProgress = onRequest({ cors: true }, async (req, res) => {
 /**
  * 6. POST /getProgress
  */
-export const getProgress = onRequest({ cors: true }, async (req, res) => {
+export const getProgress = onRequest({ cors: allowedOrigins() }, async (req, res) => {
   if (req.method !== "POST") {
     res.status(405).json({ error: "Method Not Allowed" });
     return;
   }
 
   try {
-    const { uid } = req.body;
-    if (!uid) {
-      res.status(400).json({ error: "Missing required field: uid" });
-      return;
-    }
+    // uid comes from the verified token only. Any uid in the body is
+    // ignored -- trusting it was the IDOR.
+    const auth = await authenticate(req, res);
+    if (auth.failed) return;
+    const uid = auth.uid!;
 
-    const progressSnap = await db.collection(`users/${uid}/progress`).get();
+    const progressSnap = await progressCollection(db, uid).get();
     const progressList: Record<string, any> = {};
 
     progressSnap.forEach((doc) => {
       progressList[doc.id] = doc.data();
     });
 
-    const logsSnap = await db.collection(`users/${uid}/study_logs`).orderBy("timestamp", "desc").limit(20).get();
+    const logsSnap = await studyLogsCollection(db, uid).orderBy("timestamp", "desc").limit(20).get();
     const recentLogs: any[] = [];
     logsSnap.forEach((doc) => {
       recentLogs.push({ id: doc.id, ...doc.data() });
@@ -774,62 +820,8 @@ export const getProgress = onRequest({ cors: true }, async (req, res) => {
 /**
  * Helper cosine similarity
  */
-export function cosineSimilarity(vecA: number[], vecB: number[]): number {
-  if (!vecA || !vecB || vecA.length === 0 || vecB.length === 0) return 0;
-  let dotProduct = 0;
-  let normA = 0;
-  let normB = 0;
-  for (let i = 0; i < Math.min(vecA.length, vecB.length); i++) {
-    dotProduct += vecA[i] * vecB[i];
-    normA += vecA[i] * vecA[i];
-    normB += vecB[i] * vecB[i];
-  }
-  if (normA === 0 || normB === 0) return 0;
-  return dotProduct / (Math.sqrt(normA) * Math.sqrt(normB));
-}
-
-/**
- * Helper checkDeduplication
- */
-export function checkDeduplication(
-  newEmbedding: number[],
-  existingItems: { id: string; embedding?: number[] }[]
-) {
-  let maxScore = 0;
-  let similarId: string | null = null;
-
-  for (const item of existingItems) {
-    if (item.embedding && Array.isArray(item.embedding) && item.embedding.length > 0) {
-      const score = cosineSimilarity(newEmbedding, item.embedding);
-      if (score > maxScore) {
-        maxScore = score;
-        similarId = item.id;
-      }
-    }
-  }
-
-  const scoreRounded = Math.round(maxScore * 1000) / 1000;
-
-  if (maxScore >= THRESHOLDS.SIMILARITY_BLOCK) {
-    return {
-      duplicate: true,
-      warning: `重複エラー: 類似度${THRESHOLDS.SIMILARITY_BLOCK}以上の同傾向問題が既に存在します`,
-      similarId,
-      similarityScore: scoreRounded,
-    };
-  } else if (maxScore >= 0.75) {
-    return {
-      duplicate: false,
-      warning: "類似問題が存在します (類似度: " + scoreRounded + ")",
-      similarId,
-      similarityScore: scoreRounded,
-    };
-  } else {
-    return {
-      duplicate: false,
-      warning: null,
-      similarId: null,
-      similarityScore: scoreRounded,
-    };
-  }
-}
+// cosineSimilarity() and checkDeduplication() now live in
+// src/shared/similarity.ts, imported at the top of this file. They were
+// defined here alongside the Cloud Functions entry point, which made the
+// unit test evaluate this whole module and let sampler.ts form an import
+// cycle by importing cosineSimilarity back from index.ts.

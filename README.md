@@ -1,148 +1,212 @@
-# SAA-C03 ナレッジベース蓄積機能 - バックエンドセットアップ & 仕様書
+# SAA-C03 15分学習 & ナレッジ精錬アプリ
 
-Google AI Studio + Cloud Functions for Firebase (v2) + Firestore Vector Search による、AWS SAA-C03学習問題の自動生成・Embedding化・重複排除・蓄積・検索・精錬システムです。
+AWS SAA-C03 の学習を「1セッション15分 × 250回」で回すための個人用アプリです。
+セッションごとに AI が解説資料と4択問題を生成し、解いた結果で統計を更新し、
+低正答率の問題は解説を自動改善します。
+
+**起動:**
+
+```bash
+npm install
+npm run dev          # http://localhost:3000
+```
+
+AI 機能を使うには API キーが必要です（未設定でも起動し、定型のフォールバック
+内容で動作します）。`.env.example` を `.env` にコピーして設定してください。
 
 ---
 
-## 1. ナレッジ蓄積の5ステップ
-
-本システムは以下の5ステップで「自分専用のSAA-C03問題集」を自動構築します：
-
-```
-[Step 1] 生成 (generateKnowledge)
-   └── Gemini 3.6 Flash がSAA-C03本番形式シナリオ問題(4択 + 詳細解説 + TrapNote)を生成
-[Step 2] Embedding化 (text-embedding-004)
-   └── 設問文 + 解説 + TrapNote + タグ + ドメインを768次元ベクトルに変換
-[Step 3] 重複チェック (saveKnowledge)
-   └── 同一ユーザー・タグ内既存ナレッジとコサイン類似度計算
-       - ≥ 0.92 : 保存ブロック (duplicate: true)
-       - 0.85〜0.92 : 警告付き保存 (warning)
-       - < 0.85 : 自動保存
-[Step 4] 保存 (saveKnowledge)
-   └── Firestore `users/{uid}/knowledge/{knowledgeId}` に保存
-[Step 5] 精錬 (refineKnowledge)
-   └── 解いた結果(正誤・時間・自信度)で統計更新。正答率<0.5 & 試行≥2等でGeminiが解説を自動改善
-```
-
----
-
-## 2. ディレクトリ構成
+## 1. 構成
 
 ```
 .
-├── functions/
-│   ├── src/
-│   │   └── index.ts          # Cloud Functions v2 4大API実装
-│   ├── package.json          # Node.js 20 & Firebase Admin / GenAI 依存関係
-│   └── tsconfig.json         # TypeScript設定
-├── test/
-│   └── knowledge.test.ts     # 重複チェック(コサイン類似度)ユニットテスト
-├── firestore.rules           # セキュリティルール (embedding書き込み保護)
-├── firestore.indexes.json     # Firestore Vector Search インデックス定義
-└── README.md                 # 本ドキュメント
+├── server.ts                  # Express API + Vite dev middleware (:3000)。実質のバックエンド
+├── src/
+│   ├── App.tsx                # 画面のほぼ全体
+│   ├── components/            # 15コンポーネント
+│   ├── shared/                # ★ server / client / functions が共有するロジック
+│   │   ├── curriculum.ts      #   250セッションの正典
+│   │   ├── thresholds.ts      #   重複判定などの閾値の正典
+│   │   ├── date.ts            #   JST の日付境界
+│   │   ├── embedding.ts       #   埋め込み生成方式と比較可否
+│   │   ├── similarity.ts      #   コサイン類似度・重複判定
+│   │   ├── mcq.ts             #   生成問題の構造検証
+│   │   ├── stats.ts           #   正答率・平均時間
+│   │   ├── activity.ts        #   ヒートマップ・ストリーク
+│   │   └── validators.ts      #   Zod スキーマ・選択肢シャッフル
+│   ├── data/curriculumData.ts # shared/curriculum.ts の再エクスポート（互換用）
+│   └── types.ts               # 画面側の型と SAA_TAGS
+├── functions/                 # Cloud Functions v2 (未デプロイ。§5参照)
+├── scripts/reembed.ts         # 既存データの埋め込み再生成
+├── test/                      # vitest (125テスト)
+├── data/knowledge_db.json     # ローカルの永続ストア (gitignore)
+├── firebase.json              # Firestore ルール / インデックス / Functions のデプロイ設定
+├── firestore.rules
+└── firestore.indexes.json
 ```
+
+**ローカル運用が本体で、`functions/` はまだデプロイされていません。**
+アプリが叩いているのは `server.ts` の Express API です。
 
 ---
 
-## 3. 実装されている 4つの API
+## 2. コマンド
 
-| API | メソッド | エンドポイント | 説明 |
-|---|---|---|---|
-| **問題生成** | `POST` | `/generateKnowledge` | Geminiで問題生成 ＋ text-embedding-004でベクトル化 |
-| **ナレッジ保存** | `POST` | `/saveKnowledge` | タグ重複チェック (コサイン類似度) 後にFirestoreへ保存 |
-| **ナレッジ検索** | `POST` | `/searchKnowledge` | クエリのベクトル化 ＋ フィルタ検索 ＋ 類似度/正答率順ソート |
-| **ナレッジ精錬** | `POST` | `/refineKnowledge` | 試行結果の統計更新 ＋ 低正答率時にGemini解説自動改善 |
+| コマンド | 内容 |
+|---|---|
+| `npm run dev` | 開発サーバ起動 (http://localhost:3000) |
+| `npm run check` | **型検査2種 + テストを一括実行。CI と同じ内容** |
+| `npm test` | vitest |
+| `npm run test:watch` | vitest ウォッチ |
+| `npm run lint` | アプリ側の型検査 |
+| `npm run lint:functions` | **Cloud Functions 側の型検査（別 tsconfig なので必須）** |
+| `npm run build` | 本番ビルド (`dist/`) |
+| `npm run reembed` | 既存ナレッジの埋め込みを実 API で再生成（§4） |
 
----
-
-## 4. ローカルセットアップ & テスト手順
-
-### (1) 依存関係のインストール
-
-```bash
-# ルート依存関係
-npm install
-
-# Functions依存関係
-cd functions
-npm install
-cd ..
-```
-
-### (2) ユニットテストの実行
-
-重複排除ロジック（コサイン類似度および閾値判定 0.92 / 0.85）のテストを実行します：
-
-```bash
-npx tsx test/knowledge.test.ts
-```
+> `npm run lint` は `functions/` を対象外にしています。**両方回さないと
+> functions のビルド破壊に気づけません。** `npm run check` か CI を使ってください。
 
 ---
 
-## 5. Firebase デプロイ手順
+## 3. ナレッジ蓄積の流れ
 
-### (1) Firebase CLIログイン ＆ プロジェクト設定
+```
+[1] 生成      AI がシナリオ問題(4択 + 解説 + TrapNote)を生成
+              -> src/shared/mcq.ts の validateMCQ で構造検証。
+                 correctAnswer が範囲外なら 0 に丸めず拒否する
+[2] Embedding src/shared/embedding.ts の getEmbedding で768次元化
+              -> GEMINI_API_KEY があれば text-embedding-004、無ければローカルの
+                 決定的ダミー。どちらで作ったかを embeddingKind に記録する
+[3] 重複判定  同一 uid・タグ内の既存ナレッジとコサイン類似度を計算
+              -> embeddingKind が違う相手とは比較しない (null を返す)
+              -> 閾値は src/shared/thresholds.ts が唯一の定義
+[4] 保存      data/knowledge_db.json (tmp -> rename のアトミック書き込み + .bak)
+[5] 精錬      解答結果で統計更新。正答率<0.5 かつ試行>=2 等で解説を自動改善
+```
+
+### 重複判定の閾値
+
+`src/shared/thresholds.ts` の `SIMILARITY_BLOCK` / `SIMILARITY_WARN` が唯一の
+定義です。**この README に数値は書きません**（かつて README・server・functions
+が三者三様の値を主張していたため）。
+
+### 埋め込みについての注意
+
+API キー未設定時のダミーは**位置ハッシュであり意味ベクトルではありません**。
+同一テキストは同一ベクトルになるので完全重複は検出できますが、言い換えは
+検出できません。これが API キー無しでの重複判定の正直な限界です。
+
+---
+
+## 4. API
+
+### ローカル Express (`server.ts`) — 実際にアプリが使うもの
+
+| メソッド | パス | 説明 |
+|---|---|---|
+| POST | `/api/generateKnowledge` | 問題生成 + Embedding |
+| POST | `/api/saveKnowledge` | 重複判定して保存 |
+| POST | `/api/searchKnowledge` | 検索 + 類似度/正答率ソート |
+| POST | `/api/refineKnowledge` | 統計更新 + 低正答率時の解説改善 |
+| POST | `/api/deleteKnowledge` | ナレッジ削除 |
+| POST | `/api/saveProgress` / `/api/getProgress` | 学習進捗 |
+| POST | `/api/generateSessionQueue` | 本日のキュー + ヒートマップ + ストリーク |
+| POST | `/api/generate-session-guide` | セッション解説資料の生成/取得 |
+| POST | `/api/getOrCreateSessionQuiz` | セッション3問クイズ |
+| DELETE | `/api/deleteSessionQuiz` | クイズ削除 |
+| POST | `/api/generateMilestoneTest` | マイルストーンテスト |
+| GET | `/api/exportAllData` / POST `/api/importAllData` | バックアップ / 復元 |
+| GET | `/api/aiModels` / POST `/api/saveAiModel` | AIモデル履歴 |
+| POST | `/api/checkAiStatus` | AI キーの疎通確認 |
+
+### Cloud Functions (`functions/src/index.ts`) — 未デプロイ
+
+`generateKnowledge` / `saveKnowledge` / `searchKnowledge` / `refineKnowledge` /
+`saveProgress` / `getProgress` の6本。
+
+---
+
+## 5. Firebase デプロイ
+
+**デプロイ前に読んでください。**
+
+- `.firebaserc` はリポジトリに含めていません。`firebase use --add` で設定します
+- 認証は Firebase ID トークン必須です（`functions/src/auth.ts`）。uid は
+  トークンからのみ取得し、リクエストボディの uid は無視します
+- CORS は `ALLOWED_ORIGINS`（カンマ区切り）で明示指定します。**未設定なら
+  クロスオリジン呼び出しは拒否されます**
 
 ```bash
 firebase login
-firebase use --add <YOUR_FIREBASE_PROJECT_ID>
-```
+firebase use --add
 
-### (2) 環境変数の設定 (Gemini API Key)
-
-Cloud Functions に Gemini API Key を設定します：
-
-```bash
+# Gemini API キー
 firebase functions:secrets:set GEMINI_API_KEY
-```
 
-### (3) Security Rules & Indexes & Functions デプロイ
-
-```bash
-# セキュリティルールとインデックスのデプロイ
+# ルールとインデックス
 firebase deploy --only firestore
 
-# Cloud Functions のデプロイ
+# Functions (predeploy で自動ビルド)
 firebase deploy --only functions
 ```
 
+`functions/` のビルド出力は `functions/lib/functions/src/index.js` です
+（`src/shared/` を参照するため `rootDir` がリポジトリルートになっています。
+理由は `functions/tsconfig.json` のコメント参照）。
+
 ---
 
-## 6. データモデル仕様 (Firestore)
+## 6. データモデル
 
-### Collection: `users/{uid}/knowledge/{knowledgeId}`
+### `users/{uid}/knowledge/{knowledgeId}` / ローカルでは `data/knowledge_db.json`
 
 ```typescript
 interface Knowledge {
-  id: string;                 // Q-2026-XXXX 形式
-  question: string;           // 設問文
-  choices: string[];          // 4択選択肢
-  correctAnswer: number;      // 0~3
-  explanation: string;        // なぜ正解か / 他が不正解か
-  trapNote: string;           // 間違えやすい罠・対比表
-  domain: "D1" | "D2" | "D3" | "D4"; // SAAドメイン配定
-  tags: string[];             // T01〜T14 (最大2つ)
-  difficulty: 1 | 2 | 3;      // 1:基本, 2:本番レベル, 3:難問
+  id: string;
+  uid: string;
+  type?: "problem" | "guide";
+  question: string;
+  choices: string[];          // 常に4つ (validateMCQ が保証)
+  correctAnswer: number;      // 0..3。ガイドは -1
+  explanation: string;
+  trapNote: string;
+  domain: "D1" | "D2" | "D3" | "D4";
+  tags: string[];             // T01〜T14
+  difficulty: 1 | 2 | 3;
   sourceSession: string;      // S022 等
-  embedding: number[];        // 768次元 Vector
+  embedding: number[];        // 768次元
+  embeddingKind?: string;     // "text-embedding-004" | 未設定(=dummy)
   stats: {
-    attempts: number;         // 試行回数
-    correctRate: number;      // 0.0 ~ 1.0
-    avgTimeSec: number;       // 平均解答秒数
-    lastAsked: Timestamp;     // 最終出題日時
-    confidenceHistory: ("◎" | "○" | "△")[]; // 直近5回
+    attempts: number;
+    correctCount?: number;    // 分子を整数で保持する (下記)
+    totalTimeSec?: number;
+    correctRate: number;      // correctCount / attempts の表示用
+    avgTimeSec: number;       // totalTimeSec / attempts の表示用
+    lastAsked: string;
+    confidenceHistory: ("◎" | "○" | "△")[];  // 直近5回
   };
-  quality: {
-    version: number;          // 精錬バージョン
-    upvotes: number;
-    downvotes: number;
-    autoScore: number;        // 自動品質スコア (0.0~1.0)
-  };
-  createdAt: Timestamp;
-  updatedAt: Timestamp;
+  quality: { version: number; upvotes: number; downvotes: number; autoScore: number };
+  guide?: SessionGuide;       // type === "guide" のとき
+  createdAt: string;
+  updatedAt: string;
 }
 ```
 
-### Subcollection: `users/{uid}/knowledge/{knowledgeId}/history/{version}`
+`correctRate` / `avgTimeSec` は**導出値**です。更新は必ず整数の分子
+（`correctCount` / `totalTimeSec`）から行います。丸めた値から再計算すると
+試行を重ねるほど誤差が累積し、解説自動改善のトリガ（正答率 < 0.5）が
+誤動作するためです。`correctCount` を持たない旧ドキュメントは初回更新時に
+`round(correctRate * attempts)` から復元されます。
 
-旧バージョンの `explanation`, `trapNote`, `quality`, `stats` をバックアップ保存します。
+---
+
+## 7. 開発上の注意
+
+- **日付は必ず `src/shared/date.ts` を使う。** サーバとクライアントで別実装に
+  すると JST 0〜9時にだけ食い違い、復習フェーズが消えます
+- **セッション情報は `src/shared/curriculum.ts` から取る。** 二重定義すると
+  「キューが言う内容」と「画面・AIプロンプトの内容」がずれます
+- **`data/knowledge_db.json` が壊れているとサーバは起動を拒否します。**
+  seed で上書きせず `.bak` からの復旧を促すためです
+- テストは `npm run check` で回してください。`test/consistency.test.ts` は
+  上記のような「片方だけ直す修正」による再発を検出します

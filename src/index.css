@@ -1,1 +1,148 @@
 @import "tailwindcss";
+
+/*
+ * Utilities the components already reference but that were never defined.
+ * Tailwind v4 emits nothing for an unknown class, so these all silently did
+ * nothing: `animate-fadeIn` (13 usages) meant no animation ran anywhere, and
+ * `xs:inline` meant the label it guarded was hidden at every viewport width.
+ */
+
+/* Extra breakpoint below Tailwind's `sm` (640px), for labels that should
+ * survive on narrow phones. Used by TodayStudyPanel's "手動更新" button. */
+@custom-variant xs (@media (width >= 480px));
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* The components spell it `animate-fadeIn`, which is not a name Tailwind would
+ * generate from a theme token, so define the utility directly. */
+.animate-fadeIn {
+  animation: fadeIn 0.25s ease-out;
+}
+
+/* Respect a user's reduced-motion preference: show the element, skip the
+ * movement. */
+@media (prefers-reduced-motion: reduce) {
+  .animate-fadeIn {
+    animation: none;
+  }
+}
+
+/* Slim scrollbar for the tall modal bodies (AiSettingsModal). */
+.custom-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-slate-700) transparent;
+}
+.custom-scrollbar::-webkit-scrollbar {
+  width: 8px;
+}
+.custom-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  background-color: var(--color-slate-700);
+  border-radius: 4px;
+}
+.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  background-color: var(--color-slate-600);
+}
+
+/*
+ * Typography for AI-generated markdown (MarkdownContent). react-markdown emits
+ * plain tags, and Tailwind's preflight strips their default styling, so
+ * headings and lists rendered indistinguishable from body text.
+ */
+.markdown-body h1,
+.markdown-body h2,
+.markdown-body h3 {
+  font-weight: 700;
+  color: var(--color-white);
+  margin-top: 0.75em;
+  margin-bottom: 0.35em;
+}
+.markdown-body h1 { font-size: 1.15em; }
+.markdown-body h2 { font-size: 1.08em; }
+.markdown-body h3 { font-size: 1em; }
+
+.markdown-body ul,
+.markdown-body ol {
+  padding-left: 1.25em;
+  margin: 0.35em 0;
+}
+.markdown-body ul { list-style: disc; }
+.markdown-body ol { list-style: decimal; }
+.markdown-body li { margin: 0.15em 0; }
+
+.markdown-body strong {
+  font-weight: 700;
+  color: var(--color-white);
+}
+.markdown-body em { font-style: italic; }
+
+.markdown-body code {
+  font-size: 0.92em;
+  background-color: var(--color-slate-800);
+  color: var(--color-indigo-300);
+  padding: 0.1em 0.35em;
+  border-radius: 0.25rem;
+}
+.markdown-body pre {
+  background-color: var(--color-slate-950);
+  border: 1px solid var(--color-slate-800);
+  border-radius: 0.5rem;
+  padding: 0.75em;
+  overflow-x: auto;
+  margin: 0.5em 0;
+}
+.markdown-body pre code {
+  background: none;
+  padding: 0;
+  color: var(--color-slate-200);
+}
+
+.markdown-body a {
+  color: var(--color-blue-400);
+  text-decoration: underline;
+}
+
+.markdown-body blockquote {
+  border-left: 3px solid var(--color-slate-700);
+  padding-left: 0.75em;
+  color: var(--color-slate-400);
+  margin: 0.5em 0;
+}
+
+/* remark-gfm tables. Made scrollable so a wide table does not push the page
+ * sideways. */
+.markdown-body table {
+  display: block;
+  overflow-x: auto;
+  border-collapse: collapse;
+  margin: 0.5em 0;
+  max-width: 100%;
+}
+.markdown-body th,
+.markdown-body td {
+  border: 1px solid var(--color-slate-800);
+  padding: 0.35em 0.6em;
+  text-align: left;
+}
+.markdown-body th {
+  background-color: var(--color-slate-900);
+  font-weight: 700;
+  color: var(--color-white);
+}
+
+.markdown-body hr {
+  border: 0;
+  border-top: 1px solid var(--color-slate-800);
+  margin: 0.75em 0;
+}

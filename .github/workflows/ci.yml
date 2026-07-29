@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          # Matches functions/package.json "engines". Also guards against
+          # case-sensitivity bugs: development happens on Windows, and Cloud
+          # Functions runs on Linux.
+          node-version: "20"
+          cache: npm
+
+      - run: npm ci
+
+      - name: Type-check the app
+        run: npm run lint
+
+      # Deliberately a separate step. The root tsconfig excludes functions/,
+      # which is what let a build-breaking error in functions/src sit
+      # undetected while `npm run lint` reported success.
+      - name: Type-check Cloud Functions
+        run: npm run lint:functions
+
+      - name: Test
+        run: npm test
+
+      - name: Build
+        run: npm run build

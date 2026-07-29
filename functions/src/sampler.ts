@@ -2,8 +2,9 @@ import fs from "fs";
 import path from "path";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import { GoogleGenAI } from "@google/genai";
-import { THRESHOLDS } from "./config/thresholds";
-import { cosineSimilarity } from "./index";
+import { THRESHOLDS } from "../../src/shared/thresholds";
+import { cosineSimilarity } from "../../src/shared/similarity";
+import { knowledgeCollection } from "./auth";
 
 interface BankData {
   industries: string[];
@@ -141,7 +142,9 @@ export async function isTooSimilarScenario(
       return { isSimilar: false, maxScore: 0 };
     }
 
-    const snapshot = await db.collection(`users/${uid}/knowledge`).get();
+    // Segment-based rather than a template literal: a uid containing "/"
+    // would otherwise address a different collection entirely.
+    const snapshot = await knowledgeCollection(db, uid).get();
     let maxScore = 0;
 
     snapshot.forEach((doc: any) => {

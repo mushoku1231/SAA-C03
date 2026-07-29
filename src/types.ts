@@ -14,6 +14,8 @@ export interface KnowledgeItem {
   difficulty: number;
   sourceSession: string;
   embedding: number[];
+  /** Which generator produced `embedding` (absent on older documents). */
+  embeddingKind?: string;
   stats: {
     attempts: number;
     /**
@@ -42,7 +44,12 @@ export interface KnowledgeItem {
     archivedAt: string;
   }>;
   guide?: SessionGuide;
-  similarityScore?: number;
+  /**
+   * null when the item cannot be compared against the query -- it was embedded
+   * with a different generator, so a score would be meaningless. Distinct from
+   * a genuine 0.
+   */
+  similarityScore?: number | null;
   createdAt: string;
   updatedAt: string;
 }

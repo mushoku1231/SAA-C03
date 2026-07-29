@@ -12,6 +12,21 @@ import { GoogleGenAI } from "@google/genai";
 import { z } from "zod";
 // Shared with the React client so both sides agree on the day boundary.
 import { toJstDateString, todayJst, recentJstDates } from "./src/shared/date";
+// Single source of truth for the duplicate thresholds -- previously 0.92/0.85
+// were inlined here while functions/ used 0.82/0.75.
+import { THRESHOLDS } from "./src/shared/thresholds";
+// Pure helpers live under src/shared/ so they can be unit-tested -- importing
+// server.ts starts an HTTP listener at module load.
+import { validateMCQ } from "./src/shared/mcq";
+import { updateStats } from "./src/shared/stats";
+import { computeHeatmapAndStreak } from "./src/shared/activity";
+import { ALL_250_SESSIONS, getSession } from "./src/shared/curriculum";
+import {
+  EMBEDDING_MODEL,
+  GeneratedEmbedding,
+  comparableSimilarity,
+  generateDummyEmbedding,
+} from "./src/shared/embedding";
 
 const app = express();
 const PORT = 3000;
@@ -144,6 +159,11 @@ interface KnowledgeDoc {
   difficulty: number;
   sourceSession: string;
   embedding: number[];
+  /**
+   * Which generator produced `embedding`. Absent on documents written before
+   * this was tracked, which are all dummy vectors -- see embeddingKindOf().
+   */
+  embeddingKind?: string;
   stats: {
     attempts: number;
     /**
@@ -338,7 +358,15 @@ if (loadResult.status === "corrupt") {
   process.exit(1);
 }
 if (loadResult.status === "empty") {
-  seedInitialData();
+  // Off by default. The seed documents belong to "demo-user", so the real user
+  // never sees them -- they only pad the store and skew the aggregate counters
+  // on the manage screen. A first run should start genuinely empty, matching
+  // the heatmap/streak behaviour. Set SEED_DEMO_DATA=1 to get them back for
+  // development.
+  if (process.env.SEED_DEMO_DATA === "1") {
+    console.log("SEED_DEMO_DATA=1: seeding demo knowledge items.");
+    seedInitialData();
+  }
   saveToDisk();
 }
 
@@ -355,199 +383,24 @@ function flushAndExit(signal: NodeJS.Signals) {
 process.on("SIGINT", flushAndExit);
 process.on("SIGTERM", flushAndExit);
 
-const MCQ_CHOICE_COUNT = 4;
-
-interface ValidatedMCQ {
-  question: string;
-  choices: string[];
-  correctAnswer: number;
-}
-
-/**
- * Deliberately not a discriminated union: this file compiles with `strict`
- * off, where narrowing on an `ok: true | false` discriminant does not apply,
- * so `reason` has to be present on both outcomes.
- */
-interface MCQValidation {
-  ok: boolean;
-  value: ValidatedMCQ | null;
-  reason: string;
-}
-
-/**
- * Gate a multiple-choice question coming from an AI response.
- *
- * Malformed questions are rejected outright rather than repaired. The previous
- * `typeof q.correctAnswer === "number" ? q.correctAnswer : 0` quietly turned an
- * out-of-range or missing answer into "choice 0 is correct", which persists a
- * question whose recorded answer is wrong -- worse than dropping it, because
- * the learner is then graded against it and told they were wrong.
- *
- * Reasons are Japanese because they are fed back into the retry prompt
- * alongside the other rejection notes.
- */
-function validateMCQ(raw: any): MCQValidation {
-  const reject = (reason: string): MCQValidation => ({ ok: false, value: null, reason });
-
-  if (!raw || typeof raw !== "object") {
-    return reject("問題オブジェクトが不正です");
-  }
-  const question = typeof raw.question === "string" ? raw.question.trim() : "";
-  if (!question) {
-    return reject("設問文が空です");
-  }
-  if (!Array.isArray(raw.choices)) {
-    return reject("choices が配列ではありません");
-  }
-  if (raw.choices.length !== MCQ_CHOICE_COUNT) {
-    return reject(`選択肢が${MCQ_CHOICE_COUNT}個ではありません (${raw.choices.length}個)`);
-  }
-  const choices: string[] = [];
-  for (let i = 0; i < raw.choices.length; i++) {
-    const c = raw.choices[i];
-    if (typeof c !== "string" || !c.trim()) {
-      return reject(`選択肢${i + 1}が空または文字列ではありません`);
+async function getEmbedding(text: string): Promise<GeneratedEmbedding> {
+  const ai = getGenAI();
+  if (ai) {
+    try {
+      const res = await ai.models.embedContent({ model: EMBEDDING_MODEL, contents: text });
+      const values = (res as any).embedding?.values || (res as any).embeddings?.[0]?.values;
+      if (Array.isArray(values) && values.length > 0) {
+        return { values, kind: EMBEDDING_MODEL };
+      }
+      console.warn("Embedding response had no values; falling back to the local vector.");
+    } catch (err) {
+      console.warn("Embedding request failed; falling back to the local vector:", err);
     }
-    choices.push(c);
   }
-  const answer = raw.correctAnswer;
-  if (typeof answer !== "number" || !Number.isInteger(answer)) {
-    return reject(`correctAnswer が整数ではありません (${JSON.stringify(answer)})`);
-  }
-  if (answer < 0 || answer >= choices.length) {
-    return reject(`correctAnswer が範囲外です (${answer}: 0〜${choices.length - 1} が有効)`);
-  }
-  return { ok: true, value: { question, choices, correctAnswer: answer }, reason: "" };
+  return { values: generateDummyEmbedding(text), kind: "dummy" };
 }
 
-interface StatsNumerators {
-  attempts: number;
-  correctCount: number;
-  totalTimeSec: number;
-}
 
-/**
- * Read the integer numerators out of a stats block, reconstructing them for
- * documents written before they were stored. Reconstruction is lossy by
- * definition (the rate was already rounded to 2dp) but it happens once; from
- * then on the counts are exact.
- */
-function readStatsNumerators(stats: any): StatsNumerators {
-  const attempts = stats?.attempts || 0;
-  const correctCount =
-    typeof stats?.correctCount === "number"
-      ? stats.correctCount
-      : Math.round((stats?.correctRate || 0) * attempts);
-  const totalTimeSec =
-    typeof stats?.totalTimeSec === "number"
-      ? stats.totalTimeSec
-      : Math.round((stats?.avgTimeSec || 0) * attempts);
-  return { attempts, correctCount, totalTimeSec };
-}
-
-/**
- * Fold one attempt into a stats block.
- *
- * The previous version recomputed the rate from its own rounded output
- * (`(oldRate * oldAttempts + isCorrect) / newAttempts`), so error compounded
- * with every attempt -- enough to flip the `correctRate < 0.5` refine trigger.
- * Kept pure so it can be unit-tested without a server.
- */
-function updateStats(
-  prevStats: any,
-  result: { correct: boolean; timeSec?: number; confidence?: string }
-) {
-  const prev = readStatsNumerators(prevStats);
-  const attempts = prev.attempts + 1;
-  const correctCount = prev.correctCount + (result.correct ? 1 : 0);
-  const totalTimeSec = prev.totalTimeSec + (result.timeSec || 0);
-  const confidenceHistory = [...(prevStats?.confidenceHistory || []), result.confidence || "○"].slice(-5);
-
-  return {
-    attempts,
-    correctCount,
-    totalTimeSec,
-    // Derived views, kept on the document so existing readers (the explorer
-    // list, `sort=correctRateAsc`) keep working unchanged.
-    correctRate: Math.round((correctCount / attempts) * 100) / 100,
-    avgTimeSec: Math.round(totalTimeSec / attempts),
-    lastAsked: new Date().toISOString(),
-    confidenceHistory,
-  };
-}
-
-interface HeatmapEntry {
-  date: string;
-  count: number;
-}
-
-/**
- * Build the activity heatmap and the study streak from real logs only.
- *
- * Both numbers used to be fabricated: empty days were filled with
- * `(i % 7 === 1 || i % 7 === 3 ? (i % 3) + 1 : 0)`, and the "streak" was
- * `datesSet.size` -- the total number of distinct active days, which never
- * decreases no matter how long you stop -- falling back to a hard-coded 5 when
- * there was no history at all. A study tracker that invents progress defeats
- * its own purpose, so an empty history now renders as empty.
- *
- * Kept pure, and takes pre-formatted date strings so the caller owns the
- * timezone convention.
- *
- * @param logDates    one YYYY-MM-DD per log entry (duplicates expected)
- * @param windowDates the days to render, oldest first, last element = today
- */
-function computeHeatmapAndStreak(
-  logDates: string[],
-  windowDates: string[]
-): { heatMapData: HeatmapEntry[]; streakCount: number } {
-  const counts: Record<string, number> = {};
-  for (const ds of logDates) {
-    counts[ds] = (counts[ds] || 0) + 1;
-  }
-
-  const heatMapData = windowDates.map((date) => ({ date, count: counts[date] || 0 }));
-
-  // A streak is consecutive days ending today. Today not being studied yet does
-  // not break it, so start from yesterday in that case; two idle days do.
-  let streakCount = 0;
-  let cursor = windowDates.length - 1;
-  if (cursor >= 0 && !counts[windowDates[cursor]]) {
-    cursor--; // today is still open
-  }
-  while (cursor >= 0 && counts[windowDates[cursor]]) {
-    streakCount++;
-    cursor--;
-  }
-  return { heatMapData, streakCount };
-}
-
-function generateDummyEmbedding(text: string): number[] {
-  const vec = new Array(768).fill(0);
-  for (let i = 0; i < text.length; i++) {
-    const charCode = text.charCodeAt(i);
-    const idx = (charCode * (i + 1)) % 768;
-    vec[idx] = Math.sin(charCode + i);
-  }
-  // Normalize
-  const norm = Math.sqrt(vec.reduce((sum, val) => sum + val * val, 0)) || 1;
-  return vec.map((v) => v / norm);
-}
-
-function cosineSimilarity(vecA: number[], vecB: number[]): number {
-  if (!vecA || !vecB || vecA.length === 0 || vecB.length === 0) return 0;
-  let dotProduct = 0;
-  let normA = 0;
-  let normB = 0;
-  const len = Math.min(vecA.length, vecB.length);
-  for (let i = 0; i < len; i++) {
-    dotProduct += vecA[i] * vecB[i];
-    normA += vecA[i] * vecA[i];
-    normB += vecB[i] * vecB[i];
-  }
-  if (normA === 0 || normB === 0) return 0;
-  return dotProduct / (Math.sqrt(normA) * Math.sqrt(normB));
-}
 
 function getGenAI(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -898,11 +751,15 @@ Output JSON only: {"question": "", "choices": ["", "", "", ""], "correctAnswer":
     problem.requiredService = sampleTech;
 
     const embedText = `${problem.question}\n${problem.explanation}\n${problem.trapNote}\nDomain:${domain}`;
-    embedding = generateDummyEmbedding(embedText);
+    const generated = await getEmbedding(embedText);
+    embedding = generated.values;
 
     return res.json({
       problem,
       embedding,
+      // Round-tripped through the client and back into saveKnowledge so the
+      // stored vector is labelled with how it was actually produced.
+      embeddingKind: generated.kind,
       providerUsed: pass2Result.provider,
       estimatedDuplicate: false,
     });
@@ -915,10 +772,15 @@ Output JSON only: {"question": "", "choices": ["", "", "", ""], "correctAnswer":
 // 2. POST /api/saveKnowledge
 app.post("/api/saveKnowledge", async (req, res) => {
   try {
-    const { uid = "demo-user", problem, embedding, domain, tags, difficulty, sourceSession } = req.body;
+    const { uid = "demo-user", problem, embedding, embeddingKind, domain, tags, difficulty, sourceSession } = req.body;
     if (!problem || !embedding) {
       return res.status(400).json({ error: "Missing required fields: problem, embedding" });
     }
+    // Older clients omit embeddingKind; those vectors came from the dummy path.
+    const incoming: GeneratedEmbedding = {
+      values: embedding,
+      kind: embeddingKind === EMBEDDING_MODEL ? EMBEDDING_MODEL : "dummy",
+    };
 
     // Refuse to persist a question whose recorded answer cannot be trusted.
     const validation = validateMCQ(problem);
@@ -939,28 +801,40 @@ app.post("/api/saveKnowledge", async (req, res) => {
 
     let maxSimilarity = 0;
     let similarId: string | null = null;
+    let comparedCount = 0;
 
     for (const item of existingList) {
-      const score = cosineSimilarity(embedding, item.embedding);
+      // Items embedded a different way are skipped rather than scored -- see
+      // comparableSimilarity().
+      const score = comparableSimilarity(incoming, item);
+      if (score === null) continue;
+      comparedCount++;
       if (score > maxSimilarity) {
         maxSimilarity = score;
         similarId = item.id;
       }
     }
+    if (comparedCount < existingList.length) {
+      console.warn(
+        `Dedup for ${uid}: compared ${comparedCount}/${existingList.length} items ` +
+          `(the rest were embedded with a different generator).`
+      );
+    }
 
     const roundedScore = Math.round(maxSimilarity * 1000) / 1000;
 
-    // Threshold logic
-    if (maxSimilarity >= 0.92) {
+    // Thresholds come from src/shared/thresholds.ts so the server, the client
+    // and functions/ cannot drift apart again.
+    if (maxSimilarity >= THRESHOLDS.SIMILARITY_BLOCK) {
       return res.status(409).json({
         duplicate: true,
-        message: `重複ブロック: 既存ナレッジ(${similarId})と類似度 ${roundedScore} (閾値 0.92以上) です。`,
+        message: `重複ブロック: 既存ナレッジ(${similarId})と類似度 ${roundedScore} (閾値 ${THRESHOLDS.SIMILARITY_BLOCK}以上) です。`,
         similarId,
         similarityScore: roundedScore,
       });
     }
 
-    const warning = maxSimilarity >= 0.85
+    const warning = maxSimilarity >= THRESHOLDS.SIMILARITY_WARN
       ? `警告: 既存ナレッジ(${similarId})と類似しています (類似度: ${roundedScore})`
       : null;
 
@@ -979,6 +853,7 @@ app.post("/api/saveKnowledge", async (req, res) => {
       difficulty: difficulty || problem.difficulty || 2,
       sourceSession: sourceSession || problem.sourceSession || "S001",
       embedding,
+      embeddingKind: incoming.kind,
       stats: {
         attempts: 0,
         correctCount: 0,
@@ -1043,23 +918,10 @@ app.post("/api/searchKnowledge", async (req, res) => {
   try {
     const { uid = "demo-user", query, filters, sort, topK = 20 } = req.body;
 
-    let queryEmbedding: number[] | null = null;
+    // Same generator the documents were embedded with -- see getEmbedding().
+    let queryEmbedding: GeneratedEmbedding | null = null;
     if (query && query.trim().length > 0) {
-      const ai = getGenAI();
-      if (ai) {
-        try {
-          const embedRes = await ai.models.embedContent({
-            model: "text-embedding-004",
-            contents: query.trim(),
-          });
-          const values = (embedRes as any).embedding?.values || (embedRes as any).embeddings?.[0]?.values;
-          queryEmbedding = Array.isArray(values) ? values : generateDummyEmbedding(query.trim());
-        } catch {
-          queryEmbedding = generateDummyEmbedding(query.trim());
-        }
-      } else {
-        queryEmbedding = generateDummyEmbedding(query.trim());
-      }
+      queryEmbedding = await getEmbedding(query.trim());
     }
 
     const items: KnowledgeDoc[] = Array.from(inMemoryKnowledge.values()).filter((item) => item.uid === uid);
@@ -1074,14 +936,13 @@ app.post("/api/searchKnowledge", async (req, res) => {
       return true;
     });
 
+    // null means "not comparable" (the item was embedded with a different
+    // generator), which is distinct from a genuine score of 0.
     const results = filtered.map((item) => {
-      let similarityScore = 0;
-      if (queryEmbedding) {
-        similarityScore = cosineSimilarity(queryEmbedding, item.embedding);
-      }
+      const score = queryEmbedding ? comparableSimilarity(queryEmbedding, item) : null;
       return {
         ...item,
-        similarityScore: Math.round(similarityScore * 1000) / 1000,
+        similarityScore: score === null ? null : Math.round(score * 1000) / 1000,
       };
     });
 
@@ -1089,10 +950,9 @@ app.post("/api/searchKnowledge", async (req, res) => {
       results.sort((a, b) => a.stats.correctRate - b.stats.correctRate);
     } else if (sort === "newest") {
       results.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-    } else {
-      if (queryEmbedding) {
-        results.sort((a, b) => b.similarityScore - a.similarityScore);
-      }
+    } else if (queryEmbedding) {
+      // Unscored items sort last rather than as if they scored zero.
+      results.sort((a, b) => (b.similarityScore ?? -1) - (a.similarityScore ?? -1));
     }
 
     return res.json({
@@ -1332,39 +1192,11 @@ app.post("/api/generateSessionQueue", async (req, res) => {
     if (!forceRegenerate && existingCache && existingCache.queueDate === todayDateStr && existingCache.targetPace === targetPace) {
       baseQueue = existingCache.items;
     } else {
-      // 250セッション全カタログ生成
-      const sessionCatalog = Array.from({ length: 250 }, (_, i) => {
-        const num = i + 1;
-        const id = `S${num.toString().padStart(3, "0")}`;
-        let domain: "D1" | "D2" | "D3" | "D4" = "D1";
-        let tag = "T01";
-        if (num <= 75) { domain = "D1"; tag = ["T04", "T03", "T10", "T11"][(num - 1) % 4]; }
-        else if (num <= 140) { domain = "D2"; tag = ["T01", "T02", "T05", "T06"][(num - 76) % 4]; }
-        else if (num <= 200) { domain = "D3"; tag = ["T07", "T08", "T09"][(num - 141) % 3]; }
-        else { domain = "D4"; tag = ["T12", "T13", "T14"][(num - 201) % 3]; }
-
-        const themes: Record<string, string[]> = {
-          T01: ["EC2・EBS最適構成", "Auto Scalingポリシー", "AMIバックアップ戦略"],
-          T02: ["S3アクセス制御", "S3ストレージクラス7種使い分け", "S3ライフサイクル・暗号化"],
-          T03: ["VPCサブネット設計", "IGW/NAT-GW配置", "Security Group vs NACL"],
-          T04: ["IAM基本と評価論理", "AWS Organizations + SCP", "クロスアカウントロール"],
-          T05: ["RDS Multi-AZ vs Read Replica", "DynamoDBキャパシティ設計", "ElastiCacheキャッシュ戦略"],
-          T06: ["CloudFront + OAC認証", "Route 53ルーティング", "Global Accelerator"],
-          T07: ["Lambda実行環境と非同期処理", "ECS Fargateコンテナ設計", "SQS標準キュー vs FIFO"],
-          T08: ["Kinesis Data Streams vs Firehose", "SNSクロスリージョン通知", "EventBridgeイベントルーター"],
-          T09: ["Athena S3標準クエリ", "Redshift DWH設計", "OpenSearchログ検索"],
-          T10: ["KMSキー管理と自動回転", "Secrets Manager活用", "AWS WAF / GuardDuty"],
-          T11: ["CloudTrail監査ログ", "CloudWatch Metrics Filter", "Configルールコンプライアンス"],
-          T12: ["Cost Explorer / Budget", "Savings Plans vs RI", "Storage Gatewayコスト比較"],
-          T13: ["CloudFormationテンプレート", "AWS CDK構成パターン", "Service Catalog"],
-          T14: ["Well-Architected 5柱", "災害復旧 DRパターン (RTO/RPO)", "Direct Connect / VPN"]
-        };
-
-        const tList = themes[tag] || ["AWSアーキテクチャ設計"];
-        const themeName = `${id}: ${tList[(num - 1) % tList.length]}`;
-
-        return { id, theme: themeName, domain, tag };
-      });
+      // The catalog comes from src/shared/curriculum.ts, which the client also
+      // uses. This block used to build its own with a 3-theme rotation while
+      // the client used 5, so the queue and the curriculum browser disagreed
+      // about what a session covers from S005 onward.
+      const sessionCatalog = ALL_250_SESSIONS;
 
       // 1. 復習対象選定 (完了済みセッションの中から評価が低い順 & 定期サイクルで抽出)
       const reviewCandidates = sessionCatalog.filter((s) => userProgressMap[s.id] && userProgressMap[s.id].status === "done");
@@ -1374,7 +1206,7 @@ app.post("/api/generateSessionQueue", async (req, res) => {
         return confA - confB;
       });
 
-      let reviewQueue = reviewCandidates.slice(0, numReview).map((item) => {
+      const reviewQueue = reviewCandidates.slice(0, numReview).map((item) => {
         const conf = userProgressMap[item.id]?.confidence || "○";
         const intervalLabel = conf === "△" ? "12時間後/要復習 (△)" : conf === "○" ? "翌日復習 (○)" : "3〜7日後復習 (◎)";
         return {
@@ -1388,29 +1220,12 @@ app.post("/api/generateSessionQueue", async (req, res) => {
         };
       });
 
-      // 初期状態などで復習用データが足りない場合はデフォルトを充填
-      if (reviewQueue.length < numReview) {
-        const fallbacks = [
-          { id: "S022", theme: "S3ストレージクラス7種使い分け", domain: "D2" as const, tag: "T02", conf: "○", int: "忘却曲線復習 (翌日)" },
-          { id: "S001", theme: "IAM基礎 - ユーザ/グループ/ロール", domain: "D1" as const, tag: "T04", conf: "◎", int: "忘却曲線復習 (3日後)" },
-          { id: "S004", theme: "VPC基礎 / サブネットとAZ", domain: "D1" as const, tag: "T03", conf: "△", int: "要重点復習 (12時間後)" },
-          { id: "S080", theme: "RDS Multi-AZ vs Read Replica", domain: "D2" as const, tag: "T05", conf: "○", int: "忘却曲線復習 (7日後)" },
-        ];
-        for (const fb of fallbacks) {
-          if (reviewQueue.length >= numReview) break;
-          if (!reviewQueue.some((q) => q.sessionId === fb.id)) {
-            reviewQueue.push({
-              sessionId: fb.id,
-              type: "review" as const,
-              theme: fb.theme,
-              domain: fb.domain,
-              tag: fb.tag,
-              interval: fb.int,
-              confidence: fb.conf as "△" | "◎" | "○",
-            });
-          }
-        }
-      }
+      // There is deliberately no padding here. A hard-coded list (S022, S001,
+      // S004, S080) used to top the review queue up to numReview, which
+      // presented never-studied sessions as "review, confidence ○" and
+      // persisted that claim into the saved queue. Its metadata was invented
+      // too -- it called S022 D2/T02 while the catalog generates it as D1/T03.
+      // With nothing studied yet the review queue is simply empty.
 
       // 2. 新規対象選定 (未受講セッションの先頭から numNew 件)
       const newCandidates = sessionCatalog.filter((s) => !userProgressMap[s.id] || userProgressMap[s.id].status !== "done").slice(0, numNew);
@@ -1505,9 +1320,14 @@ async function ensureSessionGuide(params: {
     const guideDocId = `GUIDE-${sessionId}`;
 
     // 1. キャッシュチェック (forceRegenerate が false の場合)
+    // A stored fallback guide counts as a miss, so a transient AI outage does
+    // not pin this session to the boilerplate forever. Because
+    // buildGuideContext() returns "" for a fallback, a cached one would leave
+    // every future quiz for this session generated with no source material --
+    // and nothing would ever retry it.
     if (!forceRegenerate) {
       const cachedDoc = inMemoryKnowledge.get(guideDocId);
-      if (cachedDoc && cachedDoc.type === "guide" && cachedDoc.guide) {
+      if (cachedDoc && cachedDoc.type === "guide" && cachedDoc.guide && !isFallbackGuide(cachedDoc.guide)) {
         return {
           guide: cachedDoc.guide,
           isAiGenerated: cachedDoc.guide.isAiGenerated !== false,
@@ -1592,8 +1412,17 @@ async function ensureSessionGuide(params: {
     guide.isAiGenerated = isAiGenerated;
 
     // 2. ナレッジノート（`inMemoryKnowledge`）へ自動保存・キャッシュ更新
+    // Only real AI output is persisted. The fallback is still returned so the
+    // user sees something, but storing it would make the degradation permanent
+    // (see the cache check above).
+    if (!isAiGenerated) {
+      console.warn(`Guide for ${sessionId} fell back to boilerplate; not caching so it can be retried.`);
+      return { guide, isAiGenerated: false, isCached: false, knowledgeId: guideDocId };
+    }
+
     const nowIso = new Date().toISOString();
     const existingDoc = inMemoryKnowledge.get(guideDocId);
+    const guideEmbedding = await getEmbedding(`${theme} ${sessionId} ${tag} ${domain} 解説`);
 
     const guideDoc: KnowledgeDoc = {
       id: guideDocId,
@@ -1608,7 +1437,8 @@ async function ensureSessionGuide(params: {
       tags: [tag],
       difficulty: 1,
       sourceSession: sessionId,
-      embedding: generateDummyEmbedding(`${theme} ${sessionId} ${tag} ${domain} 解説`),
+      embedding: guideEmbedding.values,
+      embeddingKind: guideEmbedding.kind,
       // A guide is not answered, so these counters just track regenerations;
       // correctCount tracks attempts to keep the derived rate at 1.0.
       stats: {
@@ -1641,13 +1471,18 @@ async function ensureSessionGuide(params: {
 app.post("/api/generate-session-guide", async (req, res) => {
   try {
     const { sessionId, theme, domain = "D1", tag = "T01", forceRegenerate = false, uid = "demo-user" } = req.body;
-    if (!sessionId || !theme) {
-      return res.status(400).json({ error: "Missing sessionId or theme" });
+    if (!sessionId) {
+      return res.status(400).json({ error: "Missing sessionId" });
+    }
+    // theme is optional now: the shared catalog knows what each session covers.
+    const resolvedTheme = theme || getSession(sessionId)?.theme;
+    if (!resolvedTheme) {
+      return res.status(400).json({ error: `Unknown sessionId "${sessionId}" and no theme supplied` });
     }
 
     const result = await ensureSessionGuide({
       sessionId,
-      theme,
+      theme: resolvedTheme,
       domain,
       tag,
       uid,
@@ -1796,7 +1631,10 @@ app.post("/api/getOrCreateSessionQuiz", async (req, res) => {
 
     // Generate new distinct, high-quality questions using AI (OpenRouter or Gemini)
     const aiKeys = getAIRequestKeys(req);
-    const rawTheme = theme || "AWSアーキテクチャ設計";
+    // Fall back to the canonical theme for this session rather than a generic
+    // string -- "AWSアーキテクチャ設計" as a prompt subject produces questions
+    // about nothing in particular.
+    const rawTheme = theme || getSession(sessionId)?.theme || "AWSアーキテクチャ設計";
     const coreTheme = extractCoreTheme(rawTheme) || rawTheme;
     const themeKw = extractThemeKeywords(coreTheme);
 
@@ -1964,7 +1802,11 @@ ${previousQuestionNotes.length > 0 ? `\n【このセッションで既に出題�
     const nowIso = new Date().toISOString();
     const savedDocs: KnowledgeDoc[] = [];
 
-    uniqueQuestions.slice(0, numQuestions).forEach((q, idx) => {
+    // for...of rather than forEach: getEmbedding() is async, and a callback
+    // could not await it.
+    const pending = uniqueQuestions.slice(0, numQuestions);
+    for (let idx = 0; idx < pending.length; idx++) {
+      const q = pending[idx];
       // Everything reaching here has already passed validateMCQ (AI output was
       // gated in the generation loop, fallbacks are well-formed by
       // construction). Re-checking keeps a future edit to either path from
@@ -1972,10 +1814,11 @@ ${previousQuestionNotes.length > 0 ? `\n【このセッションで既に出題�
       const mcq = validateMCQ(q);
       if (!mcq.ok) {
         console.warn(`Skipping malformed question for ${sessionId}: ${mcq.reason}`);
-        return;
+        continue;
       }
       const qId = `Q-2026-${sessionId}-${(idx + 1).toString().padStart(3, "0")}-${Math.floor(Math.random() * 1000)}`;
       const embedText = `${q.question} ${q.explanation} ${sessionId} ${theme} ${tag}`;
+      const qEmbedding = await getEmbedding(embedText);
       const doc: KnowledgeDoc = {
         id: qId,
         uid,
@@ -1989,7 +1832,8 @@ ${previousQuestionNotes.length > 0 ? `\n【このセッションで既に出題�
         tags: [tag],
         difficulty: 2,
         sourceSession: sessionId,
-        embedding: generateDummyEmbedding(embedText),
+        embedding: qEmbedding.values,
+        embeddingKind: qEmbedding.kind,
         stats: {
           attempts: 0,
           correctCount: 0,
@@ -2011,7 +1855,7 @@ ${previousQuestionNotes.length > 0 ? `\n【このセッションで既に出題�
 
       inMemoryKnowledge.set(qId, doc);
       savedDocs.push(doc);
-    });
+    }
 
     saveToDisk();
 

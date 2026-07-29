@@ -1,5 +1,14 @@
+/**
+ * Generated-question validators, shared by the Express server and the Cloud
+ * Functions implementation.
+ *
+ * Moved out of `functions/` so `server.ts` can apply the same Zod schema it
+ * always should have: the server used to accept AI output unchecked while this
+ * module sat unused next to a Functions entry point that never called half of
+ * it.
+ */
 import { z } from "zod";
-import { THRESHOLDS } from "./config/thresholds";
+import { THRESHOLDS } from "./thresholds";
 
 export const MCQSchema = z.object({
   question: z.string().min(20),

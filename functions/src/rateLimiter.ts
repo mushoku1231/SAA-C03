@@ -1,9 +1,13 @@
-import { THRESHOLDS } from "./config/thresholds";
+import { THRESHOLDS } from "../../src/shared/thresholds";
+import { quotaDoc } from "./auth";
 
 export async function checkQuotaAndRateLimit(db: any, uid: string): Promise<{ allowed: boolean; message?: string }> {
   if (!uid) return { allowed: true };
 
-  const quotaRef = db.doc(`quota/${uid}`);
+  // The quota is keyed on the caller's uid, which now comes from a verified
+  // token -- while it was read from the request body, rotating it bypassed
+  // both the daily and per-minute caps.
+  const quotaRef = quotaDoc(db, uid);
   const now = new Date();
   const todayStr = now.toISOString().split("T")[0]; // YYYY-MM-DD
   const nowMs = now.getTime();

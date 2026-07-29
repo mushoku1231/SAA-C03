@@ -6,5 +6,16 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Local JSON datastore written by server.ts, plus the .bak/.tmp files the
+# atomic save writes next to it. The leading slash scopes this to the repo
+# root, so src/data/ (the curriculum source) is unaffected -- the previous
+# "!/src/data/" negation was a no-op for that reason.
 /data/
-!/src/data/
+
+# Cloud Functions build output. This used to be committed, and the checked-in
+# copy had drifted a whole generation behind functions/src -- it still exported
+# generateSessionQueue/generateMilestoneTest, which no longer exist. Because
+# functions/package.json points "main" at lib/, deploying without rebuilding
+# shipped that stale code.
+functions/lib/

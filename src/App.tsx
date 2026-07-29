@@ -115,6 +115,23 @@ function elapsedCycleSeconds(phase: keyof typeof PHASE_DURATIONS, secondsLeft: n
   return Math.max(0, before + inCurrent);
 }
 
+/**
+ * Turn a failed Response into something worth showing the user.
+ *
+ * The server returns `{ error: "..." }` on 4xx/5xx (e.g. the validation
+ * messages from saveKnowledge/importAllData), so surface that when present
+ * rather than a bare status code.
+ */
+async function describeApiError(res: Response, fallback: string): Promise<string> {
+  try {
+    const body = await res.json();
+    if (body?.error) return `${fallback}: ${body.error}`;
+  } catch {
+    // Non-JSON body (HTML error page, empty response) -- fall through.
+  }
+  return `${fallback} (HTTP ${res.status})`;
+}
+
 const CURRENT_USER: UserProfile = {
   uid: "user-saa-main",
   email: "saa-main@example.com",
@@ -217,6 +234,23 @@ export default function App() {
   const currentUser = CURRENT_USER;
   const [authNotification, setAuthNotification] = useState<string | null>(null);
 
+  // Failures used to be logged to the console and nothing else, so a failed
+  // guide fetch opened an empty modal and a failed search silently left the
+  // previous results on screen. One channel for all of them.
+  const [appError, setAppError] = useState<string | null>(null);
+  const errorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const notifyError = (message: string) => {
+    console.error(message);
+    setAppError(message);
+    if (errorTimerRef.current) clearTimeout(errorTimerRef.current);
+    errorTimerRef.current = setTimeout(() => setAppError(null), 8000);
+  };
+
+  useEffect(() => () => {
+    if (errorTimerRef.current) clearTimeout(errorTimerRef.current);
+  }, []);
+
   // Knowledge Base State
   const [knowledgeList, setKnowledgeList] = useState<KnowledgeItem[]>([]);
   const [loading, setLoading] = useState<boolean>(false);
@@ -302,7 +336,7 @@ export default function App() {
   const [genDifficulty, setGenDifficulty] = useState<number>(2);
   const [genSourceSession, setGenSourceSession] = useState<string>("S022");
   const [generating, setGenerating] = useState<boolean>(false);
-  const [generatedDraft, setGenDraft] = useState<{ problem: any; embedding: number[] } | null>(null);
+  const [generatedDraft, setGenDraft] = useState<{ problem: any; embedding: number[]; embeddingKind?: string } | null>(null);
   const [saveStatus, setSaveStatus] = useState<{ duplicate?: boolean; message?: string; warning?: string; knowledgeId?: string } | null>(null);
 
   // Solve & Refine State
@@ -519,9 +553,11 @@ export default function App() {
         setQuizQuestions(data.questions || []);
         setQuizCreatedNew(!!data.createdNew);
         fetchKnowledge();
+      } else {
+        notifyError(await describeApiError(res, `${sessionId} の問題を取得できませんでした`));
       }
     } catch (err) {
-      console.error("Failed to get or create session quiz:", err);
+      notifyError(`${sessionId} の問題取得に失敗しました: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setLoadingQuiz(false);
     }
@@ -538,9 +574,11 @@ export default function App() {
       if (res.ok) {
         setQuizQuestions([]);
         fetchKnowledge();
+      } else {
+        notifyError(await describeApiError(res, "問題の削除に失敗しました"));
       }
     } catch (err) {
-      console.error("Failed to delete session quiz:", err);
+      notifyError(`問題の削除に失敗しました: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -564,9 +602,11 @@ export default function App() {
           setActiveGuideData(null);
           setShowGuideModal(false);
         }
+      } else {
+        notifyError(await describeApiError(res, "ナレッジの削除に失敗しました"));
       }
     } catch (err) {
-      console.error("Failed to delete knowledge item:", err);
+      notifyError(`ナレッジの削除に失敗しました: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -622,7 +662,10 @@ export default function App() {
         fetchKnowledge(),
       ]);
     } catch (err) {
-      console.error("Failed to save quiz result logs:", err);
+      // The answers are already scored on screen; what failed is persisting
+      // them, and silently losing a result is exactly what the learner must
+      // not be left guessing about.
+      notifyError(`解答結果の記録に失敗しました。進捗が保存されていない可能性があります: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -660,9 +703,15 @@ export default function App() {
         const data = await res.json();
         setActiveGuideData(data.guide);
         fetchKnowledge();
+      } else {
+        // Without this the modal stays open with activeGuideData=null, which
+        // renders as a header and footer around nothing.
+        setShowGuideModal(false);
+        notifyError(await describeApiError(res, `${sessionId} の解説を生成できませんでした`));
       }
     } catch (err) {
-      console.error("Failed to generate session guide:", err);
+      setShowGuideModal(false);
+      notifyError(`${sessionId} の解説生成に失敗しました: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setGuideLoading(false);
     }
@@ -713,7 +762,7 @@ export default function App() {
           }),
         });
       } catch (err) {
-        console.error("Failed to save review progress:", err);
+        notifyError(`復習の進捗記録に失敗しました: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
 
@@ -744,7 +793,7 @@ export default function App() {
       });
       await fetchUserProgress();
     } catch (err) {
-      console.error("Failed to record review block completion:", err);
+      notifyError(`復習ブロック完了の記録に失敗しました: ${err instanceof Error ? err.message : String(err)}`);
     }
 
     // 学習フェーズへ: 本日最初の未完了「新規」セッションへ切り替えて連鎖開始（ボタン操作起点なのでここで解説を開いてよい）
@@ -799,9 +848,11 @@ export default function App() {
       if (res.ok) {
         const data = await res.json();
         setMilestoneTestData(data);
+      } else {
+        notifyError(await describeApiError(res, "マイルストーンテストを生成できませんでした"));
       }
     } catch (e) {
-      console.error("Failed to generate milestone test:", e);
+      notifyError(`マイルストーンテストの生成に失敗しました: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setLoadingMilestoneTest(false);
     }
@@ -960,21 +1011,40 @@ export default function App() {
   }, [mainMode]);
 
   // Timer Tick Effect (A3)
+  // The updater is pure. It used to call handlePhaseAutoSwitch() from inside
+  // setSecondsLeft, but a state updater must have no side effects: React 19's
+  // StrictMode invokes updaters twice, so in development the alarm sounded
+  // twice, /api/saveProgress was POSTed twice (duplicating the study log),
+  // the desktop notification fired twice and the AI guide was generated twice
+  // (paying for the call twice).
   useEffect(() => {
-    let interval: any = null;
-    if (timerRunning) {
-      interval = setInterval(() => {
-        setSecondsLeft((prev) => {
-          if (prev <= 1) {
-            handlePhaseAutoSwitch();
-            return 0;
-          }
-          return prev - 1;
-        });
-      }, 1000);
-    }
+    if (!timerRunning) return;
+    const interval = setInterval(() => {
+      setSecondsLeft((prev) => Math.max(0, prev - 1));
+    }, 1000);
     return () => clearInterval(interval);
-  }, [timerRunning, timerPhase]);
+  }, [timerRunning]);
+
+  // Phase transition is driven by observing the clock reaching zero, not by the
+  // tick itself.
+  const phaseCompletionKeyRef = useRef<string>("");
+  useEffect(() => {
+    if (secondsLeft > 0) {
+      // Clock has time on it again -- re-arm for the next completion.
+      phaseCompletionKeyRef.current = "";
+      return;
+    }
+    if (!timerRunning) return;
+
+    // StrictMode mounts effects twice, and handlePhaseAutoSwitch's
+    // setTimerRunning(false) has not been applied yet on the second pass, so
+    // guard on the transition itself rather than relying on state.
+    const key = `${activeSessionId}:${timerPhase}`;
+    if (phaseCompletionKeyRef.current === key) return;
+    phaseCompletionKeyRef.current = key;
+
+    handlePhaseAutoSwitch();
+  }, [secondsLeft, timerRunning, timerPhase, activeSessionId]);
 
   // Automatic Phase Switch (A3)
   // タイマー満了 or 「スキップ」ボタンで呼ばれる: どちらも明示的な操作起点のため、
@@ -1030,7 +1100,9 @@ export default function App() {
       });
       fetchUserProgress();
     } catch (err) {
-      console.error("Failed to record phase log:", err);
+      // A dropped phase log leaves a gap in the heatmap and can break the
+      // streak, so it must not fail quietly.
+      notifyError(`学習ログ (${phaseTag}) の記録に失敗しました: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -1164,9 +1236,13 @@ export default function App() {
           chainOnProgressModalCloseRef.current = false;
           handleAdvanceToNextSession();
         }
+      } else {
+        // The modal deliberately stays open so the notes are not lost, but the
+        // user has to be told why it did not close.
+        notifyError(await describeApiError(res, "進捗の保存に失敗しました"));
       }
     } catch (err) {
-      console.error("Failed to save progress submit:", err);
+      notifyError(`進捗の保存に失敗しました: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setSavingProgress(false);
     }
@@ -1242,7 +1318,9 @@ export default function App() {
         }
       }
     } catch (err) {
-      console.error("Failed to fetch knowledge:", err);
+      // The list keeps showing the previous results, so say so rather than
+      // letting stale data pass for fresh.
+      notifyError(`ナレッジの取得に失敗しました (表示は前回の内容のままです): ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setLoading(false);
     }
@@ -1274,12 +1352,18 @@ export default function App() {
           sourceSession: genSourceSession,
         }),
       });
+      if (!res.ok) {
+        notifyError(await describeApiError(res, "問題の生成に失敗しました"));
+        return;
+      }
       const data = await res.json();
       if (data.problem) {
         setGenDraft(data);
+      } else {
+        notifyError("問題の生成に失敗しました: 応答に problem が含まれていません");
       }
     } catch (err) {
-      console.error("Generation error:", err);
+      notifyError(`問題の生成に失敗しました: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setGenerating(false);
     }
@@ -1297,6 +1381,10 @@ export default function App() {
           uid: currentUser.uid,
           problem: generatedDraft.problem,
           embedding: generatedDraft.embedding,
+          // Forwarded so the server stores how the vector was produced; without
+          // it the document would be labelled "dummy" and never compare against
+          // real embeddings.
+          embeddingKind: generatedDraft.embeddingKind,
           domain: genDomain,
           tags: genTags,
           difficulty: genDifficulty,
@@ -1315,7 +1403,7 @@ export default function App() {
         fetchKnowledge();
       }
     } catch (err) {
-      console.error("Save error:", err);
+      notifyError(`ナレッジの保存に失敗しました: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -1341,11 +1429,15 @@ export default function App() {
           },
         }),
       });
+      if (!res.ok) {
+        notifyError(await describeApiError(res, "解答結果の記録に失敗しました"));
+        return;
+      }
       const data = await res.json();
       setRefineResult(data);
       fetchKnowledge();
     } catch (err) {
-      console.error("Refine error:", err);
+      notifyError(`解答結果の記録に失敗しました: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setRefining(false);
     }
@@ -1435,6 +1527,8 @@ export default function App() {
       <Header
         currentUser={currentUser}
         authNotification={authNotification}
+        errorNotification={appError}
+        onDismissError={() => setAppError(null)}
         onExportData={handleExportAllData}
         onImportData={handleImportAllData}
         onOpenAiSettings={() => setShowAiSettingsModal(true)}

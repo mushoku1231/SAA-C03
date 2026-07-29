@@ -1,5 +1,5 @@
 import React, { useRef } from "react";
-import { Zap, ShieldCheck, Download, Upload, Cpu } from "lucide-react";
+import { Zap, ShieldCheck, Download, Upload, Cpu, AlertTriangle, X } from "lucide-react";
 
 export interface UserProfile {
   uid: string;
@@ -12,6 +12,9 @@ export interface UserProfile {
 interface HeaderProps {
   currentUser: UserProfile;
   authNotification: string | null;
+  /** Failure message. Rendered distinctly from authNotification (success). */
+  errorNotification?: string | null;
+  onDismissError?: () => void;
   onExportData?: () => void;
   onImportData?: (file: File) => void;
   onOpenAiSettings?: () => void;
@@ -20,6 +23,8 @@ interface HeaderProps {
 export function Header({
   currentUser,
   authNotification,
+  errorNotification,
+  onDismissError,
   onExportData,
   onImportData,
   onOpenAiSettings,
@@ -31,6 +36,10 @@ export function Header({
     if (file && onImportData) {
       onImportData(file);
     }
+    // Clear the input so picking the same file twice in a row still fires
+    // onChange. Without this, a restore that failed (or that the user wants to
+    // repeat) looks like the button simply does nothing.
+    e.target.value = "";
   };
 
   return (
@@ -119,6 +128,26 @@ export function Header({
         <div className="bg-emerald-950/80 border border-emerald-500/50 text-emerald-200 text-xs p-3 rounded-xl animate-fadeIn flex items-center gap-2">
           <ShieldCheck className="w-4 h-4 text-emerald-400" />
           <span>{authNotification}</span>
+        </div>
+      )}
+
+      {errorNotification && (
+        <div
+          role="alert"
+          className="bg-rose-950/80 border border-rose-500/50 text-rose-200 text-xs p-3 rounded-xl animate-fadeIn flex items-start gap-2"
+        >
+          <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+          <span className="flex-1 break-words">{errorNotification}</span>
+          {onDismissError && (
+            <button
+              type="button"
+              onClick={onDismissError}
+              aria-label="エラー通知を閉じる"
+              className="text-rose-400 hover:text-rose-200 transition shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
         </div>
       )}
     </header>

@@ -32,6 +32,8 @@
     "src",
     "server.ts",
     "vite.config.ts",
+    "vitest.config.ts",
+    "scripts",
     "test"
   ],
   "exclude": [
