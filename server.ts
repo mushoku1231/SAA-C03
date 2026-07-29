@@ -407,11 +407,9 @@ async function getEmbedding(text: string): Promise<GeneratedEmbedding> {
       const res = await ai.models.embedContent({
         model: EMBEDDING_MODEL,
         contents: text,
-        // gemini-embedding-001 returns 3072 floats by default (~24KB per
-        // document as JSON). Set EMBEDDING_OUTPUT_DIMENSIONS to request fewer.
-        ...(EMBEDDING_OUTPUT_DIMENSIONS
-          ? { config: { outputDimensionality: EMBEDDING_OUTPUT_DIMENSIONS } }
-          : {}),
+        // Ask for the reduced dimension: the model's native 3072 floats cost
+        // ~24KB per document as JSON, 768 costs ~6KB.
+        config: { outputDimensionality: EMBEDDING_OUTPUT_DIMENSIONS },
       });
       const values = (res as any).embedding?.values || (res as any).embeddings?.[0]?.values;
       if (Array.isArray(values) && values.length > 0) {

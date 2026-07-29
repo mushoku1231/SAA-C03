@@ -9,6 +9,7 @@
 import { describe, it, expect } from "vitest";
 import {
   EMBEDDING_MODEL,
+  EMBEDDING_OUTPUT_DIMENSIONS,
   DUMMY_EMBEDDING_DIMENSIONS,
   generateDummyEmbedding,
   embeddingKindOf,

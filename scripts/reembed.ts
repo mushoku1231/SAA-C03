@@ -22,7 +22,6 @@ import { GoogleGenAI } from "@google/genai";
 import {
   EMBEDDING_MODEL,
   EMBEDDING_OUTPUT_DIMENSIONS,
-  generateDummyEmbedding,
   embeddingKindOf,
 } from "../src/shared/embedding";
 
@@ -69,7 +68,7 @@ async function embed(text: string): Promise<number[]> {
   const res: any = await ai.models.embedContent({
     model: EMBEDDING_MODEL,
     contents: text,
-    ...(EMBEDDING_OUTPUT_DIMENSIONS ? { config: { outputDimensionality: EMBEDDING_OUTPUT_DIMENSIONS } } : {}),
+    config: { outputDimensionality: EMBEDDING_OUTPUT_DIMENSIONS },
   });
   const values = res.embedding?.values || res.embeddings?.[0]?.values;
   if (!Array.isArray(values) || values.length === 0) {

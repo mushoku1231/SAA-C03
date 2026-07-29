@@ -21,6 +21,7 @@ import {
   GEMINI_FALLBACK_MODELS,
   DEFAULT_EMBEDDING_MODEL,
   DUMMY_EMBEDDING_DIMENSIONS,
+  EMBEDDING_OUTPUT_DIMENSIONS,
 } from "../src/shared/models";
 
 function readCode(path: string): string {
@@ -112,8 +113,10 @@ describe("埋め込みモデル", () => {
     expect(DEFAULT_EMBEDDING_MODEL).not.toBe("text-embedding-004");
   });
 
-  it("環境変数で差し替えられる", () => {
-    const src = fs.readFileSync("src/shared/embedding.ts", "utf-8");
-    expect(src).toMatch(/EMBEDDING_MODEL_ID/);
+  it("実測で選んだモデルと次元数が使われている", () => {
+    // gemini-embedding-001 @768 は実測で全項目最良だった:
+    //   768次元 ~6KB/件 309ms  (OpenRouter 無料勢は 2048次元 ~16KB 576-804ms)
+    expect(DEFAULT_EMBEDDING_MODEL).toBe("gemini-embedding-001");
+    expect(EMBEDDING_OUTPUT_DIMENSIONS).toBe(768);
   });
 });
