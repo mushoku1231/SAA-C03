@@ -21,7 +21,7 @@ import path from "path";
 import { GoogleGenAI } from "@google/genai";
 import {
   EMBEDDING_MODEL,
-  EMBEDDING_DIMENSIONS,
+  EMBEDDING_OUTPUT_DIMENSIONS,
   generateDummyEmbedding,
   embeddingKindOf,
 } from "../src/shared/embedding";
@@ -66,7 +66,11 @@ function embedTextFor(doc: any): string {
 }
 
 async function embed(text: string): Promise<number[]> {
-  const res: any = await ai.models.embedContent({ model: EMBEDDING_MODEL, contents: text });
+  const res: any = await ai.models.embedContent({
+    model: EMBEDDING_MODEL,
+    contents: text,
+    ...(EMBEDDING_OUTPUT_DIMENSIONS ? { config: { outputDimensionality: EMBEDDING_OUTPUT_DIMENSIONS } } : {}),
+  });
   const values = res.embedding?.values || res.embeddings?.[0]?.values;
   if (!Array.isArray(values) || values.length === 0) {
     throw new Error("embedding response contained no values");
@@ -103,15 +107,10 @@ async function main() {
     const [id, doc] = entry as [string, any];
     try {
       const values = await embed(embedTextFor(doc));
-      if (values.length !== EMBEDDING_DIMENSIONS) {
-        console.warn(`  ${id}: unexpected dimension ${values.length}, keeping the existing vector`);
-        failed++;
-        continue;
-      }
       doc.embedding = values;
       doc.embeddingKind = EMBEDDING_MODEL;
       done++;
-      console.log(`  ${id}: re-embedded`);
+      console.log(`  ${id}: re-embedded (${values.length} dims)`);
     } catch (err) {
       // Keep going: a partial migration is fine because embeddingKind records
       // per-document which ones succeeded.
@@ -130,11 +129,8 @@ async function main() {
   if (failed > 0) {
     console.log("[reembed] Failed documents kept their previous vector and kind; re-run to retry them.");
   }
-  // Sanity: the dummy generator must still produce the same dimension, or the
-  // two kinds could not coexist in one store.
-  if (generateDummyEmbedding("x").length !== EMBEDDING_DIMENSIONS) {
-    console.warn("[reembed] WARNING: dummy embedding dimension no longer matches the API's.");
-  }
+  console.log(`[reembed] Model: ${EMBEDDING_MODEL}. Documents keep their own embeddingKind,`);
+  console.log("[reembed] so any that failed stay comparable with each other, just not with these.");
 }
 
 main().catch((err) => {

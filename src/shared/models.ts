@@ -40,12 +40,15 @@ export const OPENROUTER_FALLBACK_MODELS = [
 /**
  * Gemini generation models, tried in order.
  *
- * NOTE: unverified. `text-embedding-004` returns 404 in the Google AI Studio
- * runtime, so this whole set of names is suspect there. Run GET
- * /api/diagnostics on the deployed app -- it calls ListModels and reports what
- * the key can actually use.
+ * Verified against ListModels from the deployed runtime (56 models listed).
+ * `gemini-1.5-flash` used to be the last entry and is no longer offered, so
+ * the final fallback was dead.
  */
-export const GEMINI_FALLBACK_MODELS = ["gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-1.5-flash"];
+export const GEMINI_FALLBACK_MODELS = [
+  "gemini-2.5-flash",
+  "gemini-2.0-flash",
+  "gemini-2.0-flash-lite",
+];
 
 /**
  * The embedding model and its dimension are defined in ./embedding.ts, next to
@@ -58,4 +61,8 @@ export const GEMINI_FALLBACK_MODELS = ["gemini-2.0-flash", "gemini-2.0-flash-lit
  *    supported for embedContent"
  * GET /api/diagnostics calls ListModels and reports what the key can use.
  */
-export { EMBEDDING_MODEL as DEFAULT_EMBEDDING_MODEL, EMBEDDING_DIMENSIONS } from "./embedding";
+export {
+  EMBEDDING_MODEL as DEFAULT_EMBEDDING_MODEL,
+  DUMMY_EMBEDDING_DIMENSIONS,
+  EMBEDDING_OUTPUT_DIMENSIONS,
+} from "./embedding";

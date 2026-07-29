@@ -9,7 +9,7 @@
 import { describe, it, expect } from "vitest";
 import {
   EMBEDDING_MODEL,
-  EMBEDDING_DIMENSIONS,
+  DUMMY_EMBEDDING_DIMENSIONS,
   generateDummyEmbedding,
   embeddingKindOf,
   comparableSimilarity,
@@ -20,8 +20,8 @@ const dummy = (text: string): GeneratedEmbedding => ({ values: generateDummyEmbe
 
 describe("generateDummyEmbedding", () => {
   it("常に規定の次元数を返す", () => {
-    expect(generateDummyEmbedding("短い")).toHaveLength(EMBEDDING_DIMENSIONS);
-    expect(generateDummyEmbedding("")).toHaveLength(EMBEDDING_DIMENSIONS);
+    expect(generateDummyEmbedding("短い")).toHaveLength(DUMMY_EMBEDDING_DIMENSIONS);
+    expect(generateDummyEmbedding("")).toHaveLength(DUMMY_EMBEDDING_DIMENSIONS);
   });
 
   it("決定的: 同じ入力は同じベクトル", () => {
@@ -48,8 +48,20 @@ describe("embeddingKindOf: 旧ドキュメントの既定", () => {
     expect(embeddingKindOf({ embeddingKind: EMBEDDING_MODEL })).toBe(EMBEDDING_MODEL);
   });
 
-  it("未知の値は dummy に倒す", () => {
-    expect(embeddingKindOf({ embeddingKind: "なにか別のモデル" })).toBe("dummy");
+  it("別モデルの kind はそのまま保持する", () => {
+    // 以前は「現在のモデルと一致しなければ dummy」に倒していたが、モデルを
+    // 差し替えられるようになった今それは危険。gemini-embedding-001 (3072次元)
+    // で作った既存ドキュメントが、モデル変更後に "dummy" 扱いされ、768次元の
+    // ハッシュベクトルと比較されてしまう。まさにこの仕組みが防ぐはずの事故。
+    expect(embeddingKindOf({ embeddingKind: "gemini-embedding-001" })).toBe("gemini-embedding-001");
+  });
+
+  it("別モデルで作られたドキュメントは比較対象から外れる", () => {
+    const score = comparableSimilarity(
+      { values: [1, 0], kind: "gemini-embedding-2" },
+      { embedding: [1, 0], embeddingKind: "gemini-embedding-001" }
+    );
+    expect(score).toBeNull();
   });
 });
 

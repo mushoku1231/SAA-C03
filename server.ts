@@ -21,7 +21,15 @@ import { validateMCQ } from "./src/shared/mcq";
 import { updateStats } from "./src/shared/stats";
 import { computeHeatmapAndStreak } from "./src/shared/activity";
 import { ALL_250_SESSIONS, getSession } from "./src/shared/curriculum";
-import { checkOpenRouterModel, describeKey, listGeminiModels, probeEgress, probeEmbeddingModel } from "./src/shared/diagnostics";
+import {
+  OPENROUTER_EMBEDDING_CANDIDATES,
+  checkOpenRouterModel,
+  describeKey,
+  listGeminiModels,
+  probeEgress,
+  probeEmbeddingModel,
+  probeOpenRouterEmbedding,
+} from "./src/shared/diagnostics";
 import {
   DEFAULT_OPENROUTER_MODEL,
   OPENROUTER_FALLBACK_MODELS,
@@ -29,6 +37,7 @@ import {
 } from "./src/shared/models";
 import {
   EMBEDDING_MODEL,
+  EMBEDDING_OUTPUT_DIMENSIONS,
   GeneratedEmbedding,
   comparableSimilarity,
   generateDummyEmbedding,
@@ -395,7 +404,15 @@ async function getEmbedding(text: string): Promise<GeneratedEmbedding> {
   const ai = getGenAI();
   if (ai) {
     try {
-      const res = await ai.models.embedContent({ model: EMBEDDING_MODEL, contents: text });
+      const res = await ai.models.embedContent({
+        model: EMBEDDING_MODEL,
+        contents: text,
+        // gemini-embedding-001 returns 3072 floats by default (~24KB per
+        // document as JSON). Set EMBEDDING_OUTPUT_DIMENSIONS to request fewer.
+        ...(EMBEDDING_OUTPUT_DIMENSIONS
+          ? { config: { outputDimensionality: EMBEDDING_OUTPUT_DIMENSIONS } }
+          : {}),
+      });
       const values = (res as any).embedding?.values || (res as any).embeddings?.[0]?.values;
       if (Array.isArray(values) && values.length > 0) {
         return { values, kind: EMBEDDING_MODEL };
@@ -630,7 +647,7 @@ function safeParseJSON(rawText: string): any {
  *
  * Returns no secret values -- only whether keys are set and their length.
  */
-app.get("/api/diagnostics", async (_req, res) => {
+app.get("/api/diagnostics", async (req, res) => {
   const geminiKey = (process.env.GEMINI_API_KEY || "").trim();
 
   const report: any = {
@@ -676,11 +693,35 @@ app.get("/api/diagnostics", async (_req, res) => {
       for (const m of candidates) {
         report.embeddingProbes.push(await probeEmbeddingModel(geminiKey, m));
       }
+      // Does the chosen model honour a smaller vector? At 3072 floats a
+      // document is ~24KB of JSON; at 768 it is ~6KB. Worth knowing before
+      // committing to a storage size.
+      const primary = models.embedding[0];
+      if (primary) {
+        report.dimensionOptions = [];
+        for (const d of [768, 1536]) {
+          report.dimensionOptions.push(await probeEmbeddingModel(geminiKey, primary, d));
+        }
+      }
     } catch (err) {
       report.geminiModels = { error: err instanceof Error ? err.message : String(err) };
     }
   } else {
     report.geminiModels = { error: "GEMINI_API_KEY is not set in this environment" };
+  }
+
+  // OpenRouter's free embedding models, if a key is available. Their vector
+  // size is not published anywhere, so measuring is the only way to compare
+  // them against gemini-embedding-001 (3072 dims, ~24KB per document).
+  const orKey = (getAIRequestKeys(req).openRouterKey || "").trim();
+  if (orKey) {
+    report.openRouterEmbeddingProbes = [];
+    for (const m of OPENROUTER_EMBEDDING_CANDIDATES) {
+      report.openRouterEmbeddingProbes.push(await probeOpenRouterEmbedding(orKey, m));
+    }
+  } else {
+    report.openRouterEmbeddingProbes =
+      "OPENROUTER_API_KEY が未設定のため未計測。AI設定でキーを保存してから再実行すると、無料埋め込みモデルの次元数を測定します。";
   }
 
   res.setHeader("Cache-Control", "no-store");

@@ -20,7 +20,7 @@ import {
   OPENROUTER_FALLBACK_MODELS,
   GEMINI_FALLBACK_MODELS,
   DEFAULT_EMBEDDING_MODEL,
-  EMBEDDING_DIMENSIONS,
+  DUMMY_EMBEDDING_DIMENSIONS,
 } from "../src/shared/models";
 
 function readCode(path: string): string {
@@ -45,9 +45,11 @@ describe("モデル定義の形", () => {
     }
   });
 
-  it("埋め込みの次元数がダミー生成側と一致する", async () => {
+  it("ダミー生成の次元数が定数と一致する", async () => {
+    // API モデルの次元数(gemini-embedding-001 は 3072)とは意図的に別物。
+    // comparableSimilarity が kind 違いを比較しないので揃える必要がない。
     const { generateDummyEmbedding } = await import("../src/shared/embedding");
-    expect(generateDummyEmbedding("x")).toHaveLength(EMBEDDING_DIMENSIONS);
+    expect(generateDummyEmbedding("x")).toHaveLength(DUMMY_EMBEDDING_DIMENSIONS);
   });
 
   it("Gemini のフォールバック一覧が空でない", () => {
@@ -105,8 +107,13 @@ describe("埋め込みモデル", () => {
 
   // text-embedding-004 は Google AI Studio 上で 404 になることを確認済み。
   // どのモデルが使えるかは GET /api/diagnostics の ListModels で判明する。
-  it("差し替えの手掛かりがコメントに残っている", () => {
-    const src = fs.readFileSync("src/shared/models.ts", "utf-8");
-    expect(src).toMatch(/diagnostics/);
+  it("提供終了した text-embedding-004 が既定に戻っていない", () => {
+    // ListModels に無く、embedContent は 404 を返す。
+    expect(DEFAULT_EMBEDDING_MODEL).not.toBe("text-embedding-004");
+  });
+
+  it("環境変数で差し替えられる", () => {
+    const src = fs.readFileSync("src/shared/embedding.ts", "utf-8");
+    expect(src).toMatch(/EMBEDDING_MODEL_ID/);
   });
 });

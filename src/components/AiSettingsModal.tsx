@@ -180,7 +180,15 @@ export function AiSettingsModal({ isOpen, onClose, onSaved }: AiSettingsModalPro
     setDiagCopied(false);
     setDiagText(null);
     try {
-      const res = await fetch("/api/diagnostics", { headers: { Accept: "application/json" } });
+      // Send the key currently in the form so the probe can measure the free
+      // OpenRouter embedding models. Without it that section is skipped --
+      // the deployed environment has no OPENROUTER_API_KEY of its own.
+      const res = await fetch("/api/diagnostics", {
+        headers: {
+          Accept: "application/json",
+          "x-openrouter-key": provider === "openrouter" ? apiKey.trim() : "",
+        },
+      });
       const body = await res.text();
       if (!res.ok) {
         setDiagText([`HTTP ${res.status}`, "", body.slice(0, 2000)].join("\n"));

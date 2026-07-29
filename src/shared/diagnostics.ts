@@ -110,6 +110,58 @@ export async function probeEgress(): Promise<ProbeResult[]> {
 }
 
 /**
+ * Free embedding models on OpenRouter, as candidates to measure.
+ *
+ * Their output dimension is not published in the model metadata, and the
+ * default /api/v1/models listing does not even include embedding models -- so
+ * the only way to learn the vector size, and whether the free tier answers at
+ * all, is to call them.
+ */
+export const OPENROUTER_EMBEDDING_CANDIDATES = [
+  // Text-only, described as optimised for retrieval/RAG. The natural fit: this
+  // app embeds questions and explanations, never images.
+  "nvidia/nemotron-3-embed-1b:free",
+  // Multimodal. Listed for comparison only; the image capability is unused
+  // here and the larger context does not help a single-vector encoder.
+  "nvidia/llama-nemotron-embed-vl-1b-v2:free",
+];
+
+/**
+ * Call OpenRouter's OpenAI-compatible embeddings endpoint and report the
+ * vector size.
+ *
+ * Note this is a different request shape from Gemini's embedContent, which is
+ * why adopting one of these models is not just a name change.
+ */
+export async function probeOpenRouterEmbedding(apiKey: string, model: string): Promise<ProbeResult> {
+  return timed(`openrouter embeddings: ${model}`, async () => {
+    const res = await fetch("https://openrouter.ai/api/v1/embeddings", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey.trim()}`,
+        "Content-Type": "application/json",
+        "HTTP-Referer": "https://ai.studio",
+        "X-Title": "SAA-C03 Learning App",
+      },
+      body: JSON.stringify({ model, input: "AWS SAA-C03 の接続テスト用テキスト" }),
+      signal: AbortSignal.timeout(20000),
+    });
+    const body: any = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}: ${JSON.stringify(body?.error?.message || body).slice(0, 200)}`);
+    }
+    const values = body?.data?.[0]?.embedding;
+    if (!Array.isArray(values)) {
+      return `OK but unexpected shape: ${JSON.stringify(body).slice(0, 160)}`;
+    }
+    // Dimension drives storage: 3072 floats is roughly 24KB per document as
+    // JSON, 768 is roughly 6KB.
+    const kbPerDoc = ((values.length * 8) / 1024).toFixed(1);
+    return `OK, ${values.length} dimensions (~${kbPerDoc}KB/doc as JSON)`;
+  });
+}
+
+/**
  * Check a model id against OpenRouter's public catalogue.
  *
  * The catalogue needs no API key, so this distinguishes "your key is wrong"
@@ -155,9 +207,21 @@ export async function checkOpenRouterModel(model: string): Promise<{
   }
 }
 
-/** Try a single embedding model and report exactly what came back. */
-export async function probeEmbeddingModel(apiKey: string, model: string): Promise<ProbeResult> {
-  return timed(`embedContent: ${model}`, async () => {
+/**
+ * Try a single embedding model and report exactly what came back.
+ *
+ * `dimensions` asks the model for a shorter vector. gemini-embedding-001
+ * defaults to 3072 floats -- roughly 24KB per document once serialised, four
+ * times what the retired text-embedding-004 produced -- so whether it honours
+ * a smaller value decides how much the stored data grows.
+ */
+export async function probeEmbeddingModel(
+  apiKey: string,
+  model: string,
+  dimensions?: number
+): Promise<ProbeResult> {
+  const label = dimensions ? `embedContent: ${model} @${dimensions}d` : `embedContent: ${model}`;
+  return timed(label, async () => {
     const res = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/${model}:embedContent?key=${encodeURIComponent(apiKey)}`,
       {
@@ -166,6 +230,7 @@ export async function probeEmbeddingModel(apiKey: string, model: string): Promis
         body: JSON.stringify({
           model: `models/${model}`,
           content: { parts: [{ text: "接続テスト" }] },
+          ...(dimensions ? { outputDimensionality: dimensions } : {}),
         }),
         signal: AbortSignal.timeout(15000),
       }
