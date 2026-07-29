@@ -21,6 +21,12 @@ import { validateMCQ } from "./src/shared/mcq";
 import { updateStats } from "./src/shared/stats";
 import { computeHeatmapAndStreak } from "./src/shared/activity";
 import { ALL_250_SESSIONS, getSession } from "./src/shared/curriculum";
+import { checkOpenRouterModel, describeKey, listGeminiModels, probeEgress, probeEmbeddingModel } from "./src/shared/diagnostics";
+import {
+  DEFAULT_OPENROUTER_MODEL,
+  OPENROUTER_FALLBACK_MODELS,
+  GEMINI_FALLBACK_MODELS,
+} from "./src/shared/models";
 import {
   EMBEDDING_MODEL,
   GeneratedEmbedding,
@@ -29,7 +35,9 @@ import {
 } from "./src/shared/embedding";
 
 const app = express();
-const PORT = 3000;
+// Managed hosts (Google AI Studio, Cloud Run, …) inject the port to listen on.
+// Hard-coding 3000 works locally but makes the container unreachable there.
+const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ limit: "50mb", extended: true }));
@@ -124,7 +132,7 @@ function loadFromDisk(): LoadResult {
       }
       if (parsed.aiModels && Array.isArray(parsed.aiModels)) {
         parsed.aiModels.forEach((m: string) => {
-          if (m && typeof m === "string" && m.trim() && !m.includes("gemini-2.0-flash")) {
+          if (m && typeof m === "string" && m.trim()) {
             inMemoryAiModels.add(m.trim());
           }
         });
@@ -425,14 +433,14 @@ function getAIRequestKeys(req: express.Request) {
     (req.headers["x-openrouter-model"] as string) ||
     req.body?.openRouterModel ||
     process.env.OPENROUTER_MODEL ||
-    "google/gemini-2.0-flash-001";
+    DEFAULT_OPENROUTER_MODEL;
   return { openRouterKey, openRouterModel };
 }
 
 async function callOpenRouter(
   prompt: string,
   apiKey: string,
-  model: string = "google/gemini-2.0-flash-001",
+  model: string = DEFAULT_OPENROUTER_MODEL,
   jsonMode = true,
   temperature = 0.3
 ): Promise<string> {
@@ -470,14 +478,13 @@ async function generateAIText(
   options: AICompletionOptions = {}
 ): Promise<{ text: string | null; provider: "openrouter" | "gemini" | "none"; modelUsed?: string }> {
   const openRouterKey = options.openRouterKey ? options.openRouterKey.trim() : (process.env.OPENROUTER_API_KEY ? process.env.OPENROUTER_API_KEY.trim() : "");
-  const openRouterModel = options.openRouterModel ? options.openRouterModel.trim() : (process.env.OPENROUTER_MODEL ? process.env.OPENROUTER_MODEL.trim() : "google/gemma-4-31b-it:free");
+  const openRouterModel = options.openRouterModel ? options.openRouterModel.trim() : (process.env.OPENROUTER_MODEL ? process.env.OPENROUTER_MODEL.trim() : DEFAULT_OPENROUTER_MODEL);
 
-  // Models to retry in order if primary OpenRouter model fails (e.g., 429 rate limit)
-  const openRouterModelsToTry = [
-    openRouterModel,
-    "google/gemma-4-31b-it:free",
-    "meta-llama/llama-3.3-70b-instruct:free",
-  ].filter((m, idx, self) => m && self.indexOf(m) === idx);
+  // Requested model first, then the verified fallbacks (rate limit, outage,
+  // or the model having been retired).
+  const openRouterModelsToTry = [openRouterModel, ...OPENROUTER_FALLBACK_MODELS].filter(
+    (m, idx, self) => m && self.indexOf(m) === idx
+  );
 
   // 1. Try OpenRouter if API Key is provided
   if (openRouterKey) {
@@ -501,7 +508,7 @@ async function generateAIText(
   // 2. Try Gemini API directly
   const ai = getGenAI();
   if (ai) {
-    const geminiModelsToTry = ["gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-1.5-flash"];
+    const geminiModelsToTry = GEMINI_FALLBACK_MODELS;
     for (const gModel of geminiModelsToTry) {
       try {
         console.log(`[AI] Generating via Gemini API (${gModel})...`);
@@ -613,6 +620,73 @@ function safeParseJSON(rawText: string): any {
 // API Routes
 
 // 0. POST /api/checkAiStatus (Test connection to OpenRouter or Gemini)
+/**
+ * GET /api/diagnostics
+ *
+ * Reports what this runtime can actually do. Added because the deployed
+ * environment (Google AI Studio) differs from local in ways we could not
+ * determine by reading docs: text-embedding-004 404s and OpenRouter does not
+ * answer. Open this URL on the deployed app to get the facts.
+ *
+ * Returns no secret values -- only whether keys are set and their length.
+ */
+app.get("/api/diagnostics", async (_req, res) => {
+  const geminiKey = (process.env.GEMINI_API_KEY || "").trim();
+
+  const report: any = {
+    runtime: {
+      node: process.version,
+      platform: `${process.platform}/${process.arch}`,
+      cwd: process.cwd(),
+      nodeEnv: process.env.NODE_ENV || "(unset)",
+      port: process.env.PORT || "(unset -- server.ts falls back to 3000)",
+    },
+    keys: {
+      GEMINI_API_KEY: describeKey(process.env.GEMINI_API_KEY),
+      OPENROUTER_API_KEY: describeKey(process.env.OPENROUTER_API_KEY),
+      OPENROUTER_MODEL: process.env.OPENROUTER_MODEL || "(unset)",
+      GOOGLE_API_KEY: describeKey(process.env.GOOGLE_API_KEY),
+      // AI Studio may inject its own; list the names it set so we can see them.
+      envKeysContainingKEY: Object.keys(process.env).filter((k) => /KEY|TOKEN|SECRET/i.test(k)),
+    },
+    storage: {
+      dbFile: DB_FILE,
+      exists: fs.existsSync(DB_FILE),
+      sizeBytes: fs.existsSync(DB_FILE) ? fs.statSync(DB_FILE).size : 0,
+      note: "A managed host has an ephemeral filesystem: this resets on redeploy.",
+    },
+  };
+
+  report.egress = await probeEgress();
+
+  if (geminiKey) {
+    try {
+      const models = await listGeminiModels(geminiKey);
+      report.geminiModels = {
+        embeddingCapable: models.embedding,
+        generationCapable: models.generation,
+        totalListed: models.all.length,
+      };
+      // Probe the model the code currently hard-codes, plus whatever the API
+      // says is actually available.
+      const candidates = [EMBEDDING_MODEL, ...models.embedding.slice(0, 3)].filter(
+        (m, i, self) => m && self.indexOf(m) === i
+      );
+      report.embeddingProbes = [];
+      for (const m of candidates) {
+        report.embeddingProbes.push(await probeEmbeddingModel(geminiKey, m));
+      }
+    } catch (err) {
+      report.geminiModels = { error: err instanceof Error ? err.message : String(err) };
+    }
+  } else {
+    report.geminiModels = { error: "GEMINI_API_KEY is not set in this environment" };
+  }
+
+  res.setHeader("Cache-Control", "no-store");
+  return res.json(report);
+});
+
 app.post("/api/checkAiStatus", async (req, res) => {
   try {
     const aiKeys = getAIRequestKeys(req);
@@ -631,7 +705,24 @@ app.post("/api/checkAiStatus", async (req, res) => {
         );
         return res.json({ ok: true, provider: "openrouter", model: targetModel, text: testText });
       } catch (err: any) {
-        return res.status(400).json({ ok: false, provider: "openrouter", error: err.message });
+        // A raw 404 from OpenRouter does not say whether the key is wrong or
+        // the model simply does not exist. Check the public catalogue so the
+        // message names the actual problem.
+        const check = await checkOpenRouterModel(targetModel);
+        const error = check.exists
+          ? err.message
+          : `モデル "${targetModel}" は OpenRouter に存在しません。` +
+            (check.suggestions.length
+              ? ` 利用可能な無料モデル(JSON対応): ${check.suggestions.join(", ")}`
+              : "");
+        return res.status(400).json({
+          ok: false,
+          provider: "openrouter",
+          model: targetModel,
+          modelExists: check.exists,
+          suggestions: check.suggestions,
+          error,
+        });
       }
     } else if (hasGemini) {
       const result = await generateAIText("Hello", { ...aiKeys, jsonMode: false });
@@ -1981,7 +2072,7 @@ app.post("/api/generateMilestoneTest", async (req, res) => {
 // AI Model History Management Routes
 app.get("/api/aiModels", (req, res) => {
   return res.json({
-    models: Array.from(inMemoryAiModels).filter((m) => !m.includes("gemini-2.0-flash")),
+    models: Array.from(inMemoryAiModels),
   });
 });
 
@@ -1990,14 +2081,14 @@ app.post("/api/saveAiModel", (req, res) => {
     const { modelId } = req.body;
     if (modelId && typeof modelId === "string") {
       const trimmed = modelId.trim();
-      if (trimmed && !trimmed.includes("gemini-2.0-flash")) {
+      if (trimmed) {
         inMemoryAiModels.add(trimmed);
         saveToDisk();
       }
     }
     return res.json({
       success: true,
-      models: Array.from(inMemoryAiModels).filter((m) => !m.includes("gemini-2.0-flash")),
+      models: Array.from(inMemoryAiModels),
     });
   } catch (err: any) {
     return res.status(500).json({ error: err.message || "Failed to save AI model" });

@@ -59,6 +59,7 @@ import {
 } from "lucide-react";
 import { KnowledgeItem, SAA_TAGS, DOMAIN_INFO, UserProgress, StudyLog, DailyQueueData, SessionQueueItem, SessionGuide, ManageTab } from "./types";
 import { toJstDateString, todayJst } from "./shared/date";
+import { DEFAULT_OPENROUTER_MODEL } from "./shared/models";
 import { ALL_250_SESSIONS, SessionMeta } from "./data/curriculumData";
 import { MarkdownContent } from "./components/MarkdownContent";
 import { Header } from "./components/Header";
@@ -218,11 +219,8 @@ export default function App() {
   const getAiHeaders = () => {
     const provider = localStorage.getItem("aiProvider") || "openrouter";
     const openRouterKey = localStorage.getItem("openRouterKey") || "";
-    let openRouterModel = localStorage.getItem("openRouterModel") || "google/gemma-4-31b-it:free";
-    if (openRouterModel.includes("gemini-2.0-flash")) {
-      openRouterModel = "google/gemma-4-31b-it:free";
-    }
-    
+    const openRouterModel = localStorage.getItem("openRouterModel") || DEFAULT_OPENROUTER_MODEL;
+
     return {
       "Content-Type": "application/json",
       "x-openrouter-key": provider === "openrouter" ? openRouterKey : "",

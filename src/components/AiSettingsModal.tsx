@@ -7,7 +7,9 @@ interface AiSettingsModalProps {
   onSaved: (key: string, model: string, provider: "gemini" | "openrouter") => void;
 }
 
-const DEFAULT_MODEL = "google/gemma-4-31b-it:free";
+// Single definition, shared with the server. The literal used to be repeated
+// here and in App.tsx alongside a filter that scrubbed the broken default.
+import { DEFAULT_OPENROUTER_MODEL as DEFAULT_MODEL } from "../shared/models";
 
 export function AiSettingsModal({ isOpen, onClose, onSaved }: AiSettingsModalProps) {
   const [provider, setProvider] = useState<"gemini" | "openrouter">("openrouter");
@@ -25,10 +27,7 @@ export function AiSettingsModal({ isOpen, onClose, onSaved }: AiSettingsModalPro
 
     const savedProvider = (localStorage.getItem("aiProvider") as "gemini" | "openrouter") || "openrouter";
     const savedKey = localStorage.getItem("openRouterKey") || "";
-    let savedModel = localStorage.getItem("openRouterModel") || DEFAULT_MODEL;
-    if (savedModel.includes("gemini-2.0-flash")) {
-      savedModel = DEFAULT_MODEL;
-    }
+    const savedModel = localStorage.getItem("openRouterModel") || DEFAULT_MODEL;
 
     setProvider(savedProvider);
     setApiKey(savedKey);
@@ -50,10 +49,11 @@ export function AiSettingsModal({ isOpen, onClose, onSaved }: AiSettingsModalPro
           console.warn("Failed to parse local model history:", e);
         }
 
-        // Merge, deduplicate and filter out gemini-2.0-flash
+        // Merge and deduplicate. The old "filter out gemini-2.0-flash" step is
+        // gone: it hid a broken default instead of fixing it (see
+        // src/shared/models.ts).
         const merged = Array.from(new Set([...serverModels, ...localHistory, savedModel, DEFAULT_MODEL]))
-          .filter(Boolean)
-          .filter((m) => !m.includes("gemini-2.0-flash"));
+          .filter(Boolean);
 
         setModelHistory(merged);
 
@@ -74,9 +74,7 @@ export function AiSettingsModal({ isOpen, onClose, onSaved }: AiSettingsModalPro
         try {
           localHistory = JSON.parse(localStorage.getItem("openRouterModelHistory") || "[]");
         } catch (_) {}
-        const merged = Array.from(new Set([...localHistory, savedModel, DEFAULT_MODEL]))
-          .filter(Boolean)
-          .filter((m) => !m.includes("gemini-2.0-flash"));
+        const merged = Array.from(new Set([...localHistory, savedModel, DEFAULT_MODEL])).filter(Boolean);
         setModelHistory(merged);
         setSelectedModel(savedModel);
         setInputModel(savedModel);
