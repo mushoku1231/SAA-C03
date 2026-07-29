@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Cpu, Key, CheckCircle, AlertCircle, X, Sparkles, RefreshCw, Layers, History, Plus } from "lucide-react";
+import { Cpu, Key, CheckCircle, AlertCircle, X, Sparkles, RefreshCw, Layers, History, Plus, Stethoscope } from "lucide-react";
 
 interface AiSettingsModalProps {
   isOpen: boolean;
@@ -20,6 +20,15 @@ export function AiSettingsModal({ isOpen, onClose, onSaved }: AiSettingsModalPro
   const [isAddingNew, setIsAddingNew] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ success: boolean; message: string; provider?: string; modelUsed?: string } | null>(null);
+
+  // Environment diagnostics. Exists because the deployed runtime (Google AI
+  // Studio) behaves differently from local in ways we cannot read from docs,
+  // and DevTools is not always usable there -- so the report has to be
+  // obtainable from the UI itself.
+  const [diagRunning, setDiagRunning] = useState(false);
+  const [diagText, setDiagText] = useState<string | null>(null);
+  const [diagCopied, setDiagCopied] = useState(false);
+  const diagRef = React.useRef<HTMLTextAreaElement>(null);
 
   // Load configuration and history on mount / modal open
   useEffect(() => {
@@ -134,12 +143,16 @@ export function AiSettingsModal({ isOpen, onClose, onSaved }: AiSettingsModalPro
 
       const data = await res.json();
 
-      if (res.ok && data.success) {
+      // The server reports `ok`, not `success`. Reading the wrong field meant
+      // this branch never ran: a working connection was still shown as a
+      // failure, which is what made OpenRouter look broken.
+      if (res.ok && data.ok) {
+        const modelUsed = data.model || data.modelUsed || modelToTest;
         setTestResult({
           success: true,
-          message: `接続成功！ (使用プロバイダ: ${data.provider === "openrouter" ? "OpenRouter" : "Gemini API"}, モデル: ${data.modelUsed || modelToTest})`,
+          message: `接続成功！ (使用プロバイダ: ${data.provider === "openrouter" ? "OpenRouter" : data.provider === "demo" ? "未設定 (デモ)" : "Gemini API"}, モデル: ${modelUsed})`,
           provider: data.provider,
-          modelUsed: data.modelUsed,
+          modelUsed,
         });
 
         // Auto-save model to history upon successful test
@@ -147,7 +160,9 @@ export function AiSettingsModal({ isOpen, onClose, onSaved }: AiSettingsModalPro
       } else {
         setTestResult({
           success: false,
-          message: data.error || "AI接続テストに失敗しました。APIキーまたはモデルIDをご確認ください。",
+          message:
+            data.error ||
+            `AI接続テストに失敗しました (HTTP ${res.status})。APIキーまたはモデルIDをご確認ください。`,
         });
       }
     } catch (err: any) {
@@ -157,6 +172,54 @@ export function AiSettingsModal({ isOpen, onClose, onSaved }: AiSettingsModalPro
       });
     } finally {
       setTesting(false);
+    }
+  };
+
+  const handleRunDiagnostics = async () => {
+    setDiagRunning(true);
+    setDiagCopied(false);
+    setDiagText(null);
+    try {
+      const res = await fetch("/api/diagnostics", { headers: { Accept: "application/json" } });
+      const body = await res.text();
+      if (!res.ok) {
+        setDiagText([`HTTP ${res.status}`, "", body.slice(0, 2000)].join("\n"));
+        return;
+      }
+      // A SPA fallback returns index.html, which means the deployed build does
+      // not have this endpoint yet. Say so rather than showing raw HTML.
+      if (body.trimStart().startsWith("<")) {
+        setDiagText(
+          [
+            "サーバが JSON ではなく HTML を返しました。",
+            "デプロイされているコードに /api/diagnostics がまだ含まれていない可能性が高いです。",
+            "最新のコードを push して再デプロイしてください。",
+            "",
+            `(応答の先頭: ${body.slice(0, 120)}…)`,
+          ].join("\n")
+        );
+        return;
+      }
+      setDiagText(JSON.stringify(JSON.parse(body), null, 2));
+    } catch (err: any) {
+      setDiagText(`診断の実行に失敗しました: ${err?.message || String(err)}`);
+    } finally {
+      setDiagRunning(false);
+    }
+  };
+
+  const handleCopyDiagnostics = async () => {
+    if (!diagText) return;
+    try {
+      // Requires a secure context and, inside an iframe, clipboard-write
+      // permission -- neither is guaranteed here.
+      await navigator.clipboard.writeText(diagText);
+      setDiagCopied(true);
+      setTimeout(() => setDiagCopied(false), 2500);
+    } catch {
+      // Fallback: select the text so Ctrl+C works.
+      diagRef.current?.focus();
+      diagRef.current?.select();
     }
   };
 
@@ -379,6 +442,59 @@ export function AiSettingsModal({ isOpen, onClose, onSaved }: AiSettingsModalPro
         </div>
 
         {/* Modal Footer */}
+        {/* 環境診断: デプロイ先で何が使えるかを実際に問い合わせて表示する */}
+        <div className="px-6 pb-5 pt-1 border-t border-slate-800/70">
+          <div className="flex items-center justify-between gap-2 pt-4">
+            <div className="flex items-center gap-2 text-xs text-slate-300">
+              <Stethoscope className="w-3.5 h-3.5 text-cyan-400" />
+              <span className="font-semibold">環境診断</span>
+              <span className="text-[10px] text-slate-500">
+                利用可能なモデル・外部通信の可否を実際に確認します
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={handleRunDiagnostics}
+              disabled={diagRunning}
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-cyan-200 rounded-lg text-[11px] font-semibold transition border border-cyan-900/60 disabled:opacity-50 shrink-0"
+            >
+              <RefreshCw className={`w-3 h-3 ${diagRunning ? "animate-spin" : ""}`} />
+              <span>{diagRunning ? "診断中… (最大40秒)" : "診断を実行"}</span>
+            </button>
+          </div>
+
+          {diagRunning && (
+            <p className="text-[10px] text-slate-500 mt-2">
+              外部への疎通確認とモデル一覧の取得を行うため、完了まで10〜40秒かかります。
+            </p>
+          )}
+
+          {diagText && (
+            <div className="mt-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] text-slate-500">
+                  下のテキストを全選択してコピーしてください（クリックで全選択されます）
+                </span>
+                <button
+                  type="button"
+                  onClick={handleCopyDiagnostics}
+                  className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-[11px] font-semibold transition border border-slate-700 shrink-0"
+                >
+                  {diagCopied ? "コピーしました" : "クリップボードにコピー"}
+                </button>
+              </div>
+              <textarea
+                ref={diagRef}
+                readOnly
+                value={diagText}
+                onClick={(e) => e.currentTarget.select()}
+                spellCheck={false}
+                className="w-full h-56 bg-slate-950 border border-slate-800 rounded-xl p-3 text-[10px] font-mono text-slate-300 resize-y custom-scrollbar"
+              />
+            </div>
+          )}
+        </div>
+
         <div className="px-6 py-4 border-t border-slate-800 bg-slate-950/50 flex items-center justify-between gap-3">
           <button
             type="button"
