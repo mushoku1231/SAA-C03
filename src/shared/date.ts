@@ -33,6 +33,29 @@ export function todayJst(): string {
 }
 
 /**
+ * The UTC calendar date of an instant, as `YYYY-MM-DD`.
+ *
+ * Deliberately NOT the app's day boundary. This exists for one thing: external
+ * quotas that reset at midnight UTC (OpenRouter's per-day free-model limit).
+ * Counting those against the JST day would clear our counter at 00:00 JST while
+ * the provider's counter keeps running until 09:00 JST -- the app would think it
+ * had a fresh budget and get 429s for nine hours.
+ *
+ * Anything the learner sees ("today's queue", the heatmap, streaks) uses
+ * toJstDateString() above.
+ */
+export function toUtcDateString(date: Date | number | string = new Date()): string {
+  const ms = date instanceof Date ? date.getTime() : new Date(date).getTime();
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+/** Epoch ms of the next midnight UTC strictly after `fromMs` -- when a UTC-day quota resets. */
+export function nextUtcMidnightMs(fromMs: number = Date.now()): number {
+  const d = new Date(fromMs);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 0, 0, 0);
+}
+
+/**
  * The last `days` JST dates ending today, oldest first.
  * Used for the activity heatmap window.
  */

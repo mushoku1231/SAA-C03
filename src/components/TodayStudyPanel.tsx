@@ -15,8 +15,11 @@ import {
   HelpCircle,
   RefreshCw,
   RotateCw,
+  Sparkles,
 } from "lucide-react";
 import { UserProgress, DailyQueueData, SessionQueueItem, SessionGuide } from "../types";
+import { PrepJob, countFinishedTasks } from "../shared/prepJob";
+import type { ThrottleSnapshot } from "../shared/rateLimit";
 
 interface TodayStudyPanelProps {
   activeSessionId: string;
@@ -58,6 +61,13 @@ interface TodayStudyPanelProps {
   fetchDailyQueue: (pace: "standard" | "light" | "heavy", forceRegenerate?: boolean) => void;
   loadingQueue: boolean;
   handleSelectSession: (sessionId: string) => void;
+
+  // 今日の分の一括事前生成（サーバー側バックグラウンドジョブ）
+  prepJob: PrepJob | null;
+  prepBudget: ThrottleSnapshot | null;
+  prepStarting: boolean;
+  onStartPrepareDaily: () => void;
+  onCancelPrepareDaily: () => void;
 }
 
 export function TodayStudyPanel({
@@ -94,7 +104,18 @@ export function TodayStudyPanel({
   fetchDailyQueue,
   loadingQueue,
   handleSelectSession,
+  prepJob,
+  prepBudget,
+  prepStarting,
+  onStartPrepareDaily,
+  onCancelPrepareDaily,
 }: TodayStudyPanelProps) {
+  const prepRunning = prepJob?.status === "running";
+  const prepFinished = prepJob ? countFinishedTasks(prepJob) : 0;
+  const prepTotal = prepJob?.tasks.length ?? 0;
+  const prepCurrent = prepJob?.tasks.find((t) => t.status === "running") ?? null;
+  const prepFailed = prepJob?.tasks.filter((t) => t.status === "failed").length ?? 0;
+
   return (
     <div className="bg-gradient-to-r from-slate-900 via-indigo-950/60 to-slate-900 border-2 border-indigo-500/40 rounded-2xl p-3.5 sm:p-4 shadow-xl shadow-indigo-950/30 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-indigo-900/40">
@@ -473,6 +494,136 @@ export function TodayStudyPanel({
               <span className="hidden xs:inline">手動更新</span>
             </button>
           </div>
+        </div>
+
+        {/* 今日の分の解説・問題をまとめて事前生成（サーバー側で走るのでタブを閉じても続く） */}
+        <div className="mb-3 bg-slate-950/80 border border-slate-800 rounded-xl p-3 space-y-2.5">
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-fuchsia-400 shrink-0" />
+                <span className="text-xs font-bold text-white">今日の解説・問題をまとめて作成</span>
+              </div>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                本日のキュー分のAI解説と3問クイズを先に作ります。作成済みの分は作り直しません。
+                タブを閉じてもサーバー側で続きます。
+              </p>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-auto">
+              {prepRunning ? (
+                <button
+                  type="button"
+                  onClick={onCancelPrepareDaily}
+                  className="flex items-center gap-1.5 bg-transparent hover:bg-amber-950/40 text-amber-300 border border-amber-700/80 px-3 py-2 rounded-lg font-bold text-xs transition min-h-[38px]"
+                  title="実行中の一括生成を中断する（生成済みの分は残ります）"
+                >
+                  <span>中断</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onStartPrepareDaily}
+                  disabled={prepStarting}
+                  className="flex items-center gap-1.5 bg-fuchsia-600 hover:bg-fuchsia-500 disabled:opacity-60 disabled:cursor-not-allowed text-white px-3.5 py-2 rounded-lg font-bold text-xs transition shadow-md shadow-fuchsia-900/40 min-h-[38px] touch-manipulation active:scale-95"
+                >
+                  {prepStarting ? (
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-4 h-4" />
+                  )}
+                  <span>{prepStarting ? "開始中..." : "まとめて作成"}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {prepJob && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] font-mono">
+                <span
+                  className={
+                    prepJob.status === "completed"
+                      ? "text-emerald-300 font-bold"
+                      : prepJob.status === "running"
+                      ? "text-fuchsia-300 font-bold"
+                      : "text-amber-300 font-bold"
+                  }
+                >
+                  {prepJob.status === "running"
+                    ? "生成中"
+                    : prepJob.status === "completed"
+                    ? "完了"
+                    : prepJob.status === "canceled"
+                    ? "中断"
+                    : "停止"}
+                </span>
+                <span className="text-slate-400">
+                  {prepFinished}/{prepTotal} 件
+                </span>
+              </div>
+
+              <div className="h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                <div
+                  className={`h-full transition-all ${
+                    prepJob.status === "completed"
+                      ? "bg-emerald-500"
+                      : prepJob.status === "running"
+                      ? "bg-fuchsia-500"
+                      : "bg-amber-500"
+                  }`}
+                  style={{ width: `${prepTotal > 0 ? Math.round((prepFinished / prepTotal) * 100) : 0}%` }}
+                />
+              </div>
+
+              {prepRunning && prepCurrent && (
+                <p className="text-[11px] text-slate-400 truncate flex items-center gap-1.5">
+                  <RefreshCw className="w-3 h-3 animate-spin text-fuchsia-400 shrink-0" />
+                  <span className="font-mono text-slate-300">{prepCurrent.sessionId}</span>
+                  <span>の{prepCurrent.kind === "guide" ? "解説" : "3問クイズ"}を生成中...</span>
+                </p>
+              )}
+
+              {prepJob.message && (
+                <p
+                  className={`text-[11px] ${
+                    prepJob.status === "completed" ? "text-emerald-300" : "text-amber-300"
+                  }`}
+                >
+                  {prepJob.message}
+                </p>
+              )}
+
+              {/* 失敗した項目は隠さずそのまま出す（学習時にどこが未生成かが分かる） */}
+              {!prepRunning && prepFailed > 0 && (
+                <ul className="space-y-0.5 pt-0.5">
+                  {prepJob.tasks
+                    .filter((t) => t.status === "failed")
+                    .map((t, idx) => (
+                      <li key={idx} className="text-[10px] text-rose-300/90 truncate">
+                        <span className="font-mono">{t.sessionId}</span>{" "}
+                        {t.kind === "guide" ? "解説" : "3問クイズ"}: {t.detail || "生成に失敗しました"}
+                      </li>
+                    ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {prepBudget && (
+            <p className="text-[10px] text-slate-500 font-mono">
+              AI利用枠: 残り {prepBudget.remaining}/{prepBudget.dailyLimit} 件
+              {prepRunning && prepJob ? ` ・ このジョブの見込み最大 ${prepJob.estimatedRequests} 件` : ""}
+              {" ・ "}
+              {new Date(prepBudget.resetAtMs).toLocaleString("ja-JP", {
+                month: "numeric",
+                day: "numeric",
+                hour: "2-digit",
+                minute: "2-digit",
+              })}
+              にリセット
+            </p>
+          )}
         </div>
 
         <div className="space-y-2.5">

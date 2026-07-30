@@ -32,9 +32,11 @@
             }
         },
         {
+            // テストは vitest 前提。tsx で個別ファイルを直接実行すると
+            // 「Vitest failed to access its internal state」で必ず落ちる。
             "label": "test: ユニットテスト",
-            "type": "shell",
-            "command": "npx tsx test/knowledge.test.ts",
+            "type": "npm",
+            "script": "test",
             "problemMatcher": [],
             "group": {
                 "kind": "test",

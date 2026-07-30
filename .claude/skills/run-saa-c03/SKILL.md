@@ -110,14 +110,16 @@ fuser -k 3000/tcp   # このコンテナに lsof は無い。fuser で代替
 
 ## VS Code でのデバッグ (人間の開発者向け)
 
-`.vscode/launch.json` に4つの構成を用意済み（F5 で選択）:
+**`.vscode/launch.json` は `.gitignore` 済み（マシンローカル）**。ブラウザの実行ファイルパスがマシンごとに違い（Windows は Edge、ChromeOS Crostini は `/usr/bin/google-chrome`）、共有すると必ずどちらかで起動しないため。新しいマシンでは下記の構成を各自で作る。`.vscode/tasks.json` は環境に依らないので追跡している。
 
-- **「サーバーをデバッグ (server.ts)」** — `node --import tsx server.ts` をVS Codeのデバッガ配下で起動し、`server.ts`（Express APIルート）にブレークポイントを張れる。起動ログの `Server running on http://localhost:3000` を`serverReadyAction`が検知し、自動でブラウザ側のデバッグセッションも開始する（フルスタックデバッグがこれ1つで完結）。`.env` を `envFile` で読み込む。
-- **「ブラウザのみデバッグ (要: npm run dev 済み)」** — 既に `npm run dev` を手動起動済みの時に、ブラウザ側（React/TSXソース）にだけブレークポイントを張りたい場合用。
-- **「テストをデバッグ (knowledge.test.ts)」** — ユニットテストをデバッガ配下で実行する。
+構成（F5 で選択）:
+
+- **「サーバーをデバッグ (server.ts)」** — `node --import tsx server.ts` をVS Codeのデバッガ配下で起動し、`server.ts`（Express APIルート）にブレークポイントを張れる。起動ログの `Server running on http://localhost:3000` を`serverReadyAction`が検知し、ブラウザ側のデバッグセッションも開始する（フルスタックデバッグがこれ1つで完結）。`.env` を `envFile` で読み込む。**別のサーバーが port 3000 を掴んでいると EADDRINUSE で落ちる**ので先に止める。
+- **「ブラウザをデバッグ (Chrome)」** — 既に `npm run dev` を手動起動済みの時に、ブラウザ側（React/TSXソース）にだけブレークポイントを張りたい場合用。上のサーバー構成からも `serverReadyAction: { action: "startDebugging" }` 経由で呼ばれる。
+- **「テストをデバッグ (開いているファイル)」/「(すべて)」** — `node_modules/vitest/vitest.mjs` を `program` にして起動する。**テストファイルを `tsx` で直接実行してはいけない**（`Vitest failed to access its internal state` で必ず落ちる）。ワーカー内のブレークポイントは `autoAttachChildProcesses: true` と `--no-file-parallelism` で効かせる。
 - **「実行中のサーバーにアタッチ (port 9229)」** — `node --inspect --import tsx server.ts` で起動済みのプロセスに後から繋ぐ。
 
-ブラウザ側の構成は `type: "msedge"`（Edge）を使う。**開発機がWindowsの場合Chromeが入っていないことがある**ため、Windows標準で存在するEdgeを既定にしてある。Chromeを使いたい場合は `msedge` → `chrome`、`debugWithEdge` → `debugWithChrome` に変えるだけでよい（`runtimeExecutable` にOS依存の絶対パスは書かない — Linuxコンテナ用の `/usr/bin/google-chrome` はWindowsでは起動に失敗する）。
+ChromeOS Crostini (Debian 12) での確認済みの前提: `/usr/bin/google-chrome` が入っており、`--no-sandbox` 無しで起動する。GUI は Crostini が `DISPLAY=:0` / Wayland を渡すのでそのまま開く（起動ログに出る `drmGetDevices2()` / `UPower` の ERROR は GPU・電源サービスが無いだけの無害なノイズ）。
 
 `.vscode/tasks.json` にもタスクを用意済み: `dev: サーバー起動` / `lint: 型チェック`（既定のビルドタスク = Ctrl+Shift+B）/ `test: ユニットテスト`（既定のテストタスク）/ `build: 本番バンドル`。
 

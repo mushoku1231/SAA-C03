@@ -42,6 +42,20 @@ import {
   comparableSimilarity,
   generateDummyEmbedding,
 } from "./src/shared/embedding";
+// Every OpenRouter call goes through one throttle so the bulk "prepare today's
+// material" job cannot trip the free tier's per-minute / per-day caps.
+import {
+  DailyBudgetExhaustedError,
+  OPENROUTER_FREE_LIMITS,
+  RateLimitedError,
+  RequestThrottle,
+  ThrottleState,
+  intervalMsForRpm,
+  isDailyLimitMessage,
+  parseRetryAfterMs,
+} from "./src/shared/rateLimit";
+// Job shape shared with the client that polls it.
+import { PrepJob, PrepTask } from "./src/shared/prepJob";
 
 const app = express();
 // Managed hosts (Google AI Studio, Cloud Run, …) inject the port to listen on.
@@ -431,6 +445,49 @@ function getGenAI(): GoogleGenAI | null {
   return new GoogleGenAI({ apiKey });
 }
 
+// ---- OpenRouter 利用枠の管理 ----
+
+/**
+ * The request counter lives in its own small file rather than in
+ * knowledge_db.json: it is written on every AI request, and the knowledge DB is
+ * ~1MB of embeddings. It is also deliberately outside export/import -- restoring
+ * a backup must not hand back a spent day's allowance.
+ */
+const AI_USAGE_FILE = path.join(DATA_DIR, "ai_usage.json");
+
+function saveAiUsage(state: ThrottleState) {
+  try {
+    ensureDataDir();
+    fs.writeFileSync(AI_USAGE_FILE, JSON.stringify(state), "utf-8");
+  } catch (err) {
+    // A lost counter costs a few extra 429s, never data. Not worth failing on.
+    console.warn("Failed to persist AI usage counter:", err);
+  }
+}
+
+function loadAiUsage(): ThrottleState | null {
+  try {
+    if (!fs.existsSync(AI_USAGE_FILE)) return null;
+    return JSON.parse(fs.readFileSync(AI_USAGE_FILE, "utf-8"));
+  } catch (err) {
+    console.warn("Failed to read AI usage counter; starting from zero:", err);
+    return null;
+  }
+}
+
+const OPENROUTER_RPM = Number(process.env.OPENROUTER_RPM) || OPENROUTER_FREE_LIMITS.requestsPerMinute;
+// 50/day is the free-tier default; an account with 10+ purchased credits gets
+// 1000/day. Set OPENROUTER_DAILY_LIMIT if yours does.
+const OPENROUTER_DAILY_LIMIT =
+  Number(process.env.OPENROUTER_DAILY_LIMIT) || OPENROUTER_FREE_LIMITS.requestsPerDay;
+
+const openRouterThrottle = new RequestThrottle({
+  minIntervalMs: intervalMsForRpm(OPENROUTER_RPM),
+  dailyLimit: OPENROUTER_DAILY_LIMIT,
+  onStateChange: saveAiUsage,
+});
+openRouterThrottle.hydrate(loadAiUsage());
+
 interface AICompletionOptions {
   jsonMode?: boolean;
   temperature?: number;
@@ -452,6 +509,14 @@ function getAIRequestKeys(req: express.Request) {
   return { openRouterKey, openRouterModel };
 }
 
+/**
+ * The one place this process talks to OpenRouter's chat API.
+ *
+ * The request is queued on openRouterThrottle, so callers cannot bypass the
+ * per-minute spacing or the per-day budget by adding another call site. A 429
+ * is translated into RateLimitedError carrying the provider's own wait hint;
+ * generateAIText decides what to do with it.
+ */
 async function callOpenRouter(
   prompt: string,
   apiKey: string,
@@ -459,39 +524,72 @@ async function callOpenRouter(
   jsonMode = true,
   temperature = 0.3
 ): Promise<string> {
-  const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${apiKey.trim()}`,
-      "HTTP-Referer": "https://ai.studio",
-      "X-Title": "SAA-C03 Learning App",
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: model,
-      messages: [{ role: "user", content: prompt }],
-      temperature: temperature,
-      response_format: jsonMode ? { type: "json_object" } : undefined,
-    }),
+  return openRouterThrottle.run(async () => {
+    const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey.trim()}`,
+        "HTTP-Referer": "https://ai.studio",
+        "X-Title": "SAA-C03 Learning App",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: model,
+        messages: [{ role: "user", content: prompt }],
+        temperature: temperature,
+        response_format: jsonMode ? { type: "json_object" } : undefined,
+      }),
+    });
+
+    if (response.status === 429) {
+      const errText = await response.text();
+      const retryAfterMs = parseRetryAfterMs(response.headers, Date.now(), 20_000);
+      const isDaily = isDailyLimitMessage(errText);
+      // Push back every queued call, not just this one: the limit is per key.
+      openRouterThrottle.noteRateLimited(retryAfterMs);
+      if (isDaily) {
+        // The provider's day counter can be ahead of ours (same key used
+        // elsewhere, or a lower cap than configured). Believe the provider.
+        openRouterThrottle.markDailyExhausted();
+      }
+      throw new RateLimitedError(
+        `OpenRouter rate limited (429): ${errText}`,
+        retryAfterMs,
+        isDaily
+      );
+    }
+
+    if (!response.ok) {
+      const errText = await response.text();
+      throw new Error(`OpenRouter API error (${response.status}): ${errText}`);
+    }
+
+    const data = await response.json();
+    const text = data?.choices?.[0]?.message?.content;
+    if (!text) {
+      throw new Error("OpenRouter returned empty response text");
+    }
+    return text;
   });
-
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`OpenRouter API error (${response.status}): ${errText}`);
-  }
-
-  const data = await response.json();
-  const text = data?.choices?.[0]?.message?.content;
-  if (!text) {
-    throw new Error("OpenRouter returned empty response text");
-  }
-  return text;
 }
+
+/** How many times a single generation retries the same model after a 429. */
+const OPENROUTER_RATE_LIMIT_RETRIES = 2;
 
 async function generateAIText(
   prompt: string,
   options: AICompletionOptions = {}
-): Promise<{ text: string | null; provider: "openrouter" | "gemini" | "none"; modelUsed?: string }> {
+): Promise<{
+  text: string | null;
+  provider: "openrouter" | "gemini" | "none";
+  modelUsed?: string;
+  /**
+   * Set when OpenRouter was skipped or abandoned because the day's request
+   * allowance is gone. The bulk job stops instead of grinding through the rest
+   * of the queue collecting 429s.
+   */
+  limitReached?: boolean;
+}> {
   const openRouterKey = options.openRouterKey ? options.openRouterKey.trim() : (process.env.OPENROUTER_API_KEY ? process.env.OPENROUTER_API_KEY.trim() : "");
   const openRouterModel = options.openRouterModel ? options.openRouterModel.trim() : (process.env.OPENROUTER_MODEL ? process.env.OPENROUTER_MODEL.trim() : DEFAULT_OPENROUTER_MODEL);
 
@@ -502,20 +600,52 @@ async function generateAIText(
   );
 
   // 1. Try OpenRouter if API Key is provided
+  let limitReached = false;
   if (openRouterKey) {
-    for (const modelCandidate of openRouterModelsToTry) {
-      try {
-        console.log(`[AI] Generating via OpenRouter (${modelCandidate})...`);
-        const text = await callOpenRouter(
-          prompt,
-          openRouterKey,
-          modelCandidate,
-          options.jsonMode ?? true,
-          options.temperature ?? 0.3
-        );
-        return { text, provider: "openrouter", modelUsed: modelCandidate };
-      } catch (err: any) {
-        console.warn(`OpenRouter model (${modelCandidate}) failed:`, err.message || err);
+    // Labelled so a spent day budget breaks out of BOTH loops. Walking the
+    // remaining `:free` models would be pointless -- OpenRouter counts free
+    // requests per account, not per model, so every one of them fails the same
+    // way while burning another request from tomorrow's allowance.
+    outer: for (const modelCandidate of openRouterModelsToTry) {
+      for (let attempt = 0; attempt <= OPENROUTER_RATE_LIMIT_RETRIES; attempt++) {
+        try {
+          console.log(`[AI] Generating via OpenRouter (${modelCandidate})...`);
+          const text = await callOpenRouter(
+            prompt,
+            openRouterKey,
+            modelCandidate,
+            options.jsonMode ?? true,
+            options.temperature ?? 0.3
+          );
+          return { text, provider: "openrouter", modelUsed: modelCandidate };
+        } catch (err: any) {
+          if (err instanceof DailyBudgetExhaustedError) {
+            console.warn(`[AI] ${err.message}. Skipping OpenRouter.`);
+            limitReached = true;
+            break outer;
+          }
+          if (err instanceof RateLimitedError) {
+            if (err.isDaily) {
+              console.warn("[AI] OpenRouter reports the daily free-model limit is reached.");
+              limitReached = true;
+              break outer;
+            }
+            if (attempt < OPENROUTER_RATE_LIMIT_RETRIES) {
+              // The throttle already holds the queue back until retryAfterMs,
+              // so retrying the same model just re-enters that queue.
+              console.warn(
+                `[AI] Rate limited on ${modelCandidate}; retrying after ${Math.round(
+                  err.retryAfterMs / 1000
+                )}s (attempt ${attempt + 1}/${OPENROUTER_RATE_LIMIT_RETRIES}).`
+              );
+              continue;
+            }
+            console.warn(`[AI] Still rate limited on ${modelCandidate} after retries.`);
+            break; // try the next model
+          }
+          console.warn(`OpenRouter model (${modelCandidate}) failed:`, err.message || err);
+          break; // a non-rate-limit failure will not be fixed by retrying
+        }
       }
     }
   }
@@ -544,7 +674,7 @@ async function generateAIText(
     }
   }
 
-  return { text: null, provider: "none" };
+  return { text: null, provider: "none", limitReached };
 }
 
 function safeParseJSON(rawText: string): any {
@@ -1296,11 +1426,32 @@ app.post("/api/getProgress", async (req, res) => {
   }
 });
 
-// 7. POST /api/generateSessionQueue (A4 忘却曲線キュー自動生成 & A5 継続支援データ)
-app.post("/api/generateSessionQueue", async (req, res) => {
-  try {
-    const { uid = "demo-user", targetPace = "standard", forceRegenerate = false } = req.body;
+interface DailyQueueItem {
+  sessionId: string;
+  type: "new" | "review";
+  theme: string;
+  domain: string;
+  tag: string;
+  interval: string;
+  confidence: string;
+  isDone: boolean;
+  status: string;
+}
 
+/**
+ * 本日のキュー本体。/api/generateSessionQueue と、まとめて事前生成する
+ * バックグラウンドジョブが共有する。
+ *
+ * The job must prepare material for exactly the sessions the learner will be
+ * shown, so it reads the queue from here rather than re-deriving "today's
+ * sessions" -- the kind of second definition that has drifted before.
+ */
+function resolveDailyQueue(
+  uid: string,
+  targetPace: string,
+  forceRegenerate: boolean
+): { queue: DailyQueueItem[]; numNew: number; numReview: number; queueDate: string } {
+  {
     const userProgressMap: Record<string, UserProgressDoc> = {};
     for (const [key, val] of inMemoryProgress.entries()) {
       if (val.uid === uid) {
@@ -1382,7 +1533,7 @@ app.post("/api/generateSessionQueue", async (req, res) => {
     }
 
     // 最新の進捗状況 (isDone, status) を計算してプロパティ付与
-    const queue = baseQueue.map((item) => {
+    const queue: DailyQueueItem[] = baseQueue.map((item) => {
       const prog = userProgressMap[item.sessionId];
       const isDone = prog?.status === "done";
       return {
@@ -1392,6 +1543,17 @@ app.post("/api/generateSessionQueue", async (req, res) => {
         confidence: prog?.confidence || item.confidence || "未学習",
       };
     });
+
+    return { queue, numNew, numReview, queueDate: todayDateStr };
+  }
+}
+
+// 7. POST /api/generateSessionQueue (A4 忘却曲線キュー自動生成 & A5 継続支援データ)
+app.post("/api/generateSessionQueue", async (req, res) => {
+  try {
+    const { uid = "demo-user", targetPace = "standard", forceRegenerate = false } = req.body;
+
+    const { queue, numNew, numReview, queueDate } = resolveDailyQueue(uid, targetPace, forceRegenerate);
 
     const newItems = queue.filter((q) => q.type === "new");
     const completedNewCount = newItems.filter((q) => q.isDone).length;
@@ -1413,7 +1575,7 @@ app.post("/api/generateSessionQueue", async (req, res) => {
 
     return res.json({
       targetPace,
-      queueDate: todayDateStr,
+      queueDate,
       planInfo: {
         newTargetPerDay: numNew,
         reviewTargetPerDay: numReview,
@@ -1444,7 +1606,14 @@ async function ensureSessionGuide(params: {
   uid?: string;
   forceRegenerate?: boolean;
   aiKeys: { openRouterKey: string; openRouterModel: string };
-}): Promise<{ guide: any; isAiGenerated: boolean; isCached: boolean; knowledgeId: string }> {
+}): Promise<{
+  guide: any;
+  isAiGenerated: boolean;
+  isCached: boolean;
+  knowledgeId: string;
+  /** True when generation was blocked by the AI request budget, not by content. */
+  limitReached?: boolean;
+}> {
   const { sessionId, theme, domain = "D1", tag = "T01", uid = "demo-user", forceRegenerate = false, aiKeys } = params;
   {
     const guideDocId = `GUIDE-${sessionId}`;
@@ -1547,7 +1716,13 @@ async function ensureSessionGuide(params: {
     // (see the cache check above).
     if (!isAiGenerated) {
       console.warn(`Guide for ${sessionId} fell back to boilerplate; not caching so it can be retried.`);
-      return { guide, isAiGenerated: false, isCached: false, knowledgeId: guideDocId };
+      return {
+        guide,
+        isAiGenerated: false,
+        isCached: false,
+        knowledgeId: guideDocId,
+        limitReached: aiRes.limitReached,
+      };
     }
 
     const nowIso = new Date().toISOString();
@@ -1716,13 +1891,44 @@ function buildGuideContext(guide: any): string {
   return parts.join("\n\n");
 }
 
-// 8. POST /api/getOrCreateSessionQuiz (問題が存在しなければ3問自動生成)
-app.post("/api/getOrCreateSessionQuiz", async (req, res) => {
-  try {
-    const { sessionId, theme, domain = "D1", tag = "T01", numQuestions = 3, forceRegenerate = false, uid = "demo-user" } = req.body;
-    if (!sessionId) {
-      return res.status(400).json({ error: "Missing required field: sessionId" });
-    }
+// セッション3問クイズの取得・生成本体。
+// ルートハンドラと、まとめて事前生成するバックグラウンドジョブの両方から使う。
+async function ensureSessionQuiz(params: {
+  sessionId: string;
+  theme?: string;
+  domain?: string;
+  tag?: string;
+  numQuestions?: number;
+  forceRegenerate?: boolean;
+  uid?: string;
+  aiKeys: { openRouterKey: string; openRouterModel: string };
+}): Promise<{
+  sessionId: string;
+  theme?: string;
+  domain: string;
+  tag: string;
+  createdNew: boolean;
+  questions: KnowledgeDoc[];
+  /**
+   * How many of `questions` actually came from the AI. The rest are the
+   * boilerplate fallbacks, which exist so the screen is never empty but are not
+   * study material worth reporting as prepared.
+   */
+  aiGeneratedCount?: number;
+  /** True when generation was blocked by the AI request budget, not by content. */
+  limitReached?: boolean;
+}> {
+  {
+    const {
+      sessionId,
+      theme,
+      domain = "D1",
+      tag = "T01",
+      numQuestions = 3,
+      forceRegenerate = false,
+      uid = "demo-user",
+      aiKeys,
+    } = params;
 
     // Clear old questions for this session if forceRegenerate is requested
     // （作り直し時は、直前に出した問題を「避けるべき出題」としてAIに伝えるため控えておく）
@@ -1749,18 +1955,17 @@ app.post("/api/getOrCreateSessionQuiz", async (req, res) => {
     }
 
     if (existingForSession.length >= 1 && !forceRegenerate) {
-      return res.json({
+      return {
         sessionId,
         theme: theme || existingForSession[0].question,
         domain: domain || existingForSession[0].domain,
-        tag: tag || existingForSession[0].tags?.[0],
+        tag: tag || existingForSession[0].tags?.[0] || "T01",
         createdNew: false,
         questions: existingForSession,
-      });
+      };
     }
 
     // Generate new distinct, high-quality questions using AI (OpenRouter or Gemini)
-    const aiKeys = getAIRequestKeys(req);
     // Fall back to the canonical theme for this session rather than a generic
     // string -- "AWSアーキテクチャ設計" as a prompt subject produces questions
     // about nothing in particular.
@@ -1772,9 +1977,11 @@ app.post("/api/getOrCreateSessionQuiz", async (req, res) => {
     // 土台が無いまま生成させると、AIは可用性/KMS暗号化/コスト最適化という
     // 汎用3点セットに落ちてしまうため、未生成なら先にガイドを作ってから出題する。
     let guideContext = "";
+    let limitReached = false;
     try {
       const guideResult = await ensureSessionGuide({ sessionId, theme: rawTheme, domain, tag, uid, aiKeys });
       guideContext = buildGuideContext(guideResult.guide);
+      limitReached = limitReached || !!guideResult.limitReached;
     } catch (err) {
       console.warn("Failed to prepare session guide for quiz grounding:", err);
     }
@@ -1834,6 +2041,7 @@ ${previousQuestionNotes.length > 0 ? `\n【このセッションで既に出題�
         jsonMode: true,
         temperature: 0.7,
       });
+      limitReached = limitReached || !!aiRes.limitReached;
       if (!aiRes.text) break; // AI利用不可 → フォールバックへ
       try {
         const parsed = safeParseJSON(aiRes.text);
@@ -1919,6 +2127,12 @@ ${previousQuestionNotes.length > 0 ? `\n【このセッションで既に出題�
       }
     ];
 
+    // 何問がAI生成で、何問が定型フォールバックかを分けて持つ。
+    // Padding below is boilerplate that mentions no real service behaviour, so
+    // reporting it as "3 questions prepared" would tell the learner material
+    // exists when it does not.
+    const aiGeneratedCount = Math.min(uniqueQuestions.length, numQuestions);
+
     for (const fb of fallbacks) {
       if (uniqueQuestions.length >= numQuestions) break;
       const normalizedFb = fb.question.replace(/\s+/g, "").slice(0, 40);
@@ -1989,14 +2203,39 @@ ${previousQuestionNotes.length > 0 ? `\n【このセッションで既に出題�
 
     saveToDisk();
 
-    return res.json({
+    return {
       sessionId,
       theme,
       domain,
       tag,
       createdNew: true,
       questions: savedDocs,
+      aiGeneratedCount,
+      limitReached,
+    };
+  }
+}
+
+// 8. POST /api/getOrCreateSessionQuiz (問題が存在しなければ3問自動生成)
+app.post("/api/getOrCreateSessionQuiz", async (req, res) => {
+  try {
+    const { sessionId, theme, domain = "D1", tag = "T01", numQuestions = 3, forceRegenerate = false, uid = "demo-user" } = req.body;
+    if (!sessionId) {
+      return res.status(400).json({ error: "Missing required field: sessionId" });
+    }
+
+    const result = await ensureSessionQuiz({
+      sessionId,
+      theme,
+      domain,
+      tag,
+      numQuestions,
+      forceRegenerate,
+      uid,
+      aiKeys: getAIRequestKeys(req),
     });
+
+    return res.json(result);
   } catch (error: any) {
     console.error("Error in getOrCreateSessionQuiz:", error);
     return res.status(500).json({ error: error.message || "Failed to get or create session quiz" });
@@ -2030,6 +2269,269 @@ app.delete("/api/deleteSessionQuiz", (req, res) => {
     console.error("Error in deleteSessionQuiz:", error);
     return res.status(500).json({ error: error.message || "Failed to delete session quiz" });
   }
+});
+
+// ---- 8c. 今日の学習・問題のまとめて事前生成（バックグラウンドジョブ） ----
+
+/**
+ * 「今日の分をまとめて作る」ボタンの実体。
+ *
+ * The work is the same ensureSessionGuide() / ensureSessionQuiz() the study
+ * screen calls on demand -- this only front-loads it so the 15-minute cycle
+ * never waits on the AI. Two properties matter:
+ *
+ *   - It runs server-side and detached from the request. Closing the tab or
+ *     reloading does not stop it; the client polls for state.
+ *   - It spends AI requests through openRouterThrottle like everything else,
+ *     and stops the moment the day's allowance is gone rather than collecting
+ *     429s for the rest of the queue.
+ *
+ * Anything already generated is reported as "skipped" without an AI call, so
+ * pressing the button twice costs nothing.
+ */
+// One job per user at a time. Deliberately in memory only: a half-finished job
+// is not state worth restoring, and everything it produced is already persisted
+// as knowledge documents.
+const prepJobs: Map<string, PrepJob> = new Map();
+const prepCancelRequests: Set<string> = new Set();
+
+/** Whether a usable (AI-generated, non-boilerplate) guide is already cached. */
+function hasUsableGuide(sessionId: string): boolean {
+  const doc = inMemoryKnowledge.get(`GUIDE-${sessionId}`);
+  return !!(doc && doc.type === "guide" && doc.guide && !isFallbackGuide(doc.guide));
+}
+
+/** How many questions already exist for a session. */
+function countSessionQuestions(uid: string, sessionId: string): number {
+  let count = 0;
+  inMemoryKnowledge.forEach((doc) => {
+    if (doc.uid === uid && doc.sourceSession === sessionId && doc.type !== "guide") count++;
+  });
+  return count;
+}
+
+/**
+ * Build the task list for today.
+ *
+ * Review items only need the guide (the recall phase shows its keyCheckpoints);
+ * new items need the guide and the 3-question quiz. Sessions already completed
+ * today are left out -- the learner will not be shown them again.
+ */
+function buildPrepTasks(queue: DailyQueueItem[]): PrepTask[] {
+  const pending = queue.filter((item) => !(item.isDone || item.status === "done"));
+  const reviews = pending.filter((item) => item.type === "review");
+  const news = pending.filter((item) => item.type === "new");
+
+  const tasks: PrepTask[] = [];
+  // Ordered the way the learner will meet them: review recall first, then each
+  // new session's material.
+  for (const item of reviews) {
+    tasks.push({ sessionId: item.sessionId, theme: item.theme, kind: "guide", status: "pending" });
+  }
+  for (const item of news) {
+    tasks.push({ sessionId: item.sessionId, theme: item.theme, kind: "guide", status: "pending" });
+    tasks.push({ sessionId: item.sessionId, theme: item.theme, kind: "quiz", status: "pending" });
+  }
+  return tasks;
+}
+
+/**
+ * Worst-case AI requests for a task list, so the client can warn before
+ * starting. A cached guide or an existing quiz costs nothing; quiz generation
+ * may take a second pass when the first one is rejected for drifting off theme.
+ */
+function estimatePrepRequests(tasks: PrepTask[], uid: string): number {
+  let total = 0;
+  for (const task of tasks) {
+    if (task.kind === "guide") {
+      if (!hasUsableGuide(task.sessionId)) total += 1;
+    } else if (countSessionQuestions(uid, task.sessionId) < 1) {
+      total += 2;
+    }
+  }
+  return total;
+}
+
+async function runPrepJob(job: PrepJob, aiKeys: { openRouterKey: string; openRouterModel: string }) {
+  for (const task of job.tasks) {
+    if (prepCancelRequests.has(job.uid)) {
+      job.status = "canceled";
+      job.message = "中断しました。生成済みの分はそのまま使えます。";
+      break;
+    }
+
+    task.status = "running";
+    try {
+      if (task.kind === "guide") {
+        const alreadyCached = hasUsableGuide(task.sessionId);
+        const meta = getSession(task.sessionId);
+        const result = await ensureSessionGuide({
+          sessionId: task.sessionId,
+          theme: task.theme || meta?.theme || task.sessionId,
+          domain: meta?.domain,
+          tag: meta?.tag,
+          uid: job.uid,
+          aiKeys,
+        });
+        if (result.limitReached) {
+          job.limitReached = true;
+        }
+        if (result.isCached || alreadyCached) {
+          task.status = "skipped";
+          task.detail = "生成済みの解説を利用";
+        } else if (result.isAiGenerated) {
+          task.status = "done";
+          task.detail = "解説を生成しました";
+        } else {
+          task.status = "failed";
+          task.detail = result.limitReached
+            ? "AI利用枠を使い切ったため未生成"
+            : "AI生成に失敗しました（学習時に再試行されます）";
+        }
+      } else {
+        const existingCount = countSessionQuestions(job.uid, task.sessionId);
+        const meta = getSession(task.sessionId);
+        const result = await ensureSessionQuiz({
+          sessionId: task.sessionId,
+          theme: task.theme || meta?.theme,
+          domain: meta?.domain,
+          tag: meta?.tag,
+          numQuestions: 3,
+          uid: job.uid,
+          aiKeys,
+        });
+        if (result.limitReached) {
+          job.limitReached = true;
+        }
+        const aiCount = result.aiGeneratedCount ?? result.questions.length;
+        if (!result.createdNew) {
+          task.status = "skipped";
+          task.detail = `作成済みの ${existingCount} 問を利用`;
+        } else if (aiCount === 0) {
+          // 定型フォールバックしか無い状態を「作成できた」と報告しない。
+          task.status = "failed";
+          task.detail = result.limitReached
+            ? "AI利用枠を使い切ったため未生成（定型問題で仮置き）"
+            : "AI生成に失敗しました（定型問題で仮置き）";
+        } else {
+          task.status = "done";
+          task.detail =
+            aiCount < result.questions.length
+              ? `${aiCount} 問を作成（残り ${result.questions.length - aiCount} 問は定型）`
+              : `${aiCount} 問を作成しました`;
+        }
+      }
+    } catch (err: any) {
+      if (err instanceof DailyBudgetExhaustedError) {
+        job.limitReached = true;
+      }
+      task.status = "failed";
+      task.detail = err?.message || String(err);
+      console.warn(`[PrepJob ${job.id}] ${task.kind} for ${task.sessionId} failed:`, err);
+    }
+
+    if (job.limitReached) {
+      // Every remaining task would fail the same way. Stop and say so rather
+      // than filling the report with identical errors.
+      const budget = openRouterThrottle.snapshot();
+      job.status = "failed";
+      job.message =
+        `本日のAI利用枠を使い切ったため中断しました（${budget.used}/${budget.dailyLimit}件）。` +
+        `${new Date(budget.resetAtMs).toLocaleString("ja-JP")} 以降に再開できます。`;
+      break;
+    }
+  }
+
+  if (job.status === "running") {
+    job.status = "completed";
+    const generated = job.tasks.filter((t) => t.status === "done").length;
+    const skipped = job.tasks.filter((t) => t.status === "skipped").length;
+    const failed = job.tasks.filter((t) => t.status === "failed").length;
+    job.message = `完了: 新規生成 ${generated} 件 / 生成済み ${skipped} 件${failed > 0 ? ` / 失敗 ${failed} 件` : ""}`;
+  }
+
+  job.finishedAt = new Date().toISOString();
+  prepCancelRequests.delete(job.uid);
+  console.log(`[PrepJob ${job.id}] ${job.status}: ${job.message || ""}`);
+}
+
+function prepJobResponse(job: PrepJob | null) {
+  return {
+    job,
+    budget: openRouterThrottle.snapshot(),
+  };
+}
+
+// POST /api/prepareDailyContent (今日のキュー分の解説・問題をまとめて先に作る)
+app.post("/api/prepareDailyContent", (req, res) => {
+  try {
+    const { uid = "demo-user", targetPace = "standard" } = req.body;
+
+    const running = prepJobs.get(uid);
+    if (running && running.status === "running") {
+      // Not an error: the button was pressed again while the job is working, or
+      // in a second tab. Hand back the job in progress.
+      return res.status(200).json({ ...prepJobResponse(running), alreadyRunning: true });
+    }
+
+    // forceRegenerate:false -- the job prepares material for the queue the
+    // learner already has, it does not re-pick today's sessions.
+    const { queue, queueDate } = resolveDailyQueue(uid, targetPace, false);
+    const tasks = buildPrepTasks(queue);
+
+    if (tasks.length === 0) {
+      return res.status(200).json({
+        ...prepJobResponse(null),
+        message: "本日の未消化セッションがありません。",
+      });
+    }
+
+    const job: PrepJob = {
+      id: `PREP-${Date.now()}`,
+      uid,
+      queueDate,
+      status: "running",
+      startedAt: new Date().toISOString(),
+      estimatedRequests: estimatePrepRequests(tasks, uid),
+      tasks,
+    };
+    prepJobs.set(uid, job);
+    prepCancelRequests.delete(uid);
+
+    // Detached on purpose: the response returns now and the work continues in
+    // the background. Failures are recorded on the job, which the client polls.
+    const aiKeys = getAIRequestKeys(req);
+    void runPrepJob(job, aiKeys).catch((err) => {
+      job.status = "failed";
+      job.message = err?.message || String(err);
+      job.finishedAt = new Date().toISOString();
+      console.error(`[PrepJob ${job.id}] crashed:`, err);
+    });
+
+    return res.status(202).json(prepJobResponse(job));
+  } catch (error: any) {
+    console.error("Error in prepareDailyContent:", error);
+    return res.status(500).json({ error: error.message || "Failed to start daily content preparation" });
+  }
+});
+
+// GET /api/prepareDailyContentStatus (進行状況のポーリング)
+app.get("/api/prepareDailyContentStatus", (req, res) => {
+  const uid = (req.query.uid as string) || "demo-user";
+  return res.json(prepJobResponse(prepJobs.get(uid) || null));
+});
+
+// POST /api/cancelPrepareDailyContent (実行中ジョブの中断要求)
+app.post("/api/cancelPrepareDailyContent", (req, res) => {
+  const { uid = "demo-user" } = req.body || {};
+  const job = prepJobs.get(uid);
+  if (!job || job.status !== "running") {
+    return res.json({ ...prepJobResponse(job || null), canceled: false });
+  }
+  // Checked between tasks: a request already in flight is paid for either way,
+  // so letting it finish wastes nothing.
+  prepCancelRequests.add(uid);
+  return res.json({ ...prepJobResponse(job), canceled: true });
 });
 
 // NOTE: /api/exportAllData and /api/importAllData used to be defined here as

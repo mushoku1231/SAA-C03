@@ -114,6 +114,9 @@ API キー未設定時のダミーは**位置ハッシュであり意味ベク�
 | POST | `/api/generate-session-guide` | セッション解説資料の生成/取得 |
 | POST | `/api/getOrCreateSessionQuiz` | セッション3問クイズ |
 | DELETE | `/api/deleteSessionQuiz` | クイズ削除 |
+| POST | `/api/prepareDailyContent` | 本日のキュー分の解説・クイズを一括生成（即時応答・処理はサーバ側で継続） |
+| GET | `/api/prepareDailyContentStatus` | 一括生成の進行状況と AI 利用枠の残り |
+| POST | `/api/cancelPrepareDailyContent` | 一括生成の中断要求 |
 | POST | `/api/generateMilestoneTest` | マイルストーンテスト |
 | GET | `/api/exportAllData` / POST `/api/importAllData` | バックアップ / 復元 |
 | GET | `/api/aiModels` / POST `/api/saveAiModel` | AIモデル履歴 |
@@ -208,5 +211,10 @@ interface Knowledge {
   「キューが言う内容」と「画面・AIプロンプトの内容」がずれます
 - **`data/knowledge_db.json` が壊れているとサーバは起動を拒否します。**
   seed で上書きせず `.bak` からの復旧を促すためです
+- **OpenRouter への呼び出しは `openRouterThrottle` を通す。** 無料枠は
+  20リクエスト/分・50リクエスト/日（アカウント単位・UTC 0時リセット）で、
+  「今日の分をまとめて作成」は一度に10〜20本投げます。枠は
+  `OPENROUTER_RPM` / `OPENROUTER_DAILY_LIMIT` で上書きできます
+  （クレジット購入済みアカウントは1日1000本）
 - テストは `npm run check` で回してください。`test/consistency.test.ts` は
   上記のような「片方だけ直す修正」による再発を検出します

@@ -60,6 +60,8 @@ import {
 import { KnowledgeItem, SAA_TAGS, DOMAIN_INFO, UserProgress, StudyLog, DailyQueueData, SessionQueueItem, SessionGuide, ManageTab } from "./types";
 import { toJstDateString, todayJst } from "./shared/date";
 import { DEFAULT_OPENROUTER_MODEL } from "./shared/models";
+import type { PrepJob, PrepJobResponse } from "./shared/prepJob";
+import type { ThrottleSnapshot } from "./shared/rateLimit";
 import { ALL_250_SESSIONS, SessionMeta } from "./data/curriculumData";
 import { MarkdownContent } from "./components/MarkdownContent";
 import { Header } from "./components/Header";
@@ -984,6 +986,93 @@ export default function App() {
     fetchDailyQueue(targetPace);
   }, [currentUser.uid, targetPace]);
 
+  // ---- 今日の分をまとめて事前生成（サーバー側バックグラウンドジョブ） ----
+  // 実体はサーバーで走るので、タブを閉じてもリロードしても止まらない。
+  // ここが持つのは「今どうなっているか」の表示だけ。
+  const [prepJob, setPrepJob] = useState<PrepJob | null>(null);
+  const [prepBudget, setPrepBudget] = useState<ThrottleSnapshot | null>(null);
+  const [prepStarting, setPrepStarting] = useState<boolean>(false);
+
+  const applyPrepResponse = (data: PrepJobResponse) => {
+    setPrepJob(data.job);
+    setPrepBudget(data.budget);
+  };
+
+  const fetchPrepStatus = async (): Promise<PrepJob | null> => {
+    try {
+      const res = await fetch(`/api/prepareDailyContentStatus?uid=${encodeURIComponent(currentUser.uid)}`);
+      if (!res.ok) return null;
+      const data: PrepJobResponse = await res.json();
+      applyPrepResponse(data);
+      return data.job;
+    } catch (err) {
+      // Polling failures are not worth a banner -- the next tick retries, and
+      // the job keeps running server-side regardless.
+      console.warn("Failed to poll daily preparation status:", err);
+      return null;
+    }
+  };
+
+  // リロード後や別タブで開き直したときに、実行中のジョブを拾い直す
+  useEffect(() => {
+    fetchPrepStatus();
+  }, [currentUser.uid]);
+
+  // 実行中のあいだだけポーリングする
+  useEffect(() => {
+    if (prepJob?.status !== "running") return;
+    const interval = setInterval(async () => {
+      const job = await fetchPrepStatus();
+      if (job && job.status !== "running") {
+        // 生成された解説・問題を一覧へ反映
+        fetchKnowledge();
+      }
+    }, 2500);
+    return () => clearInterval(interval);
+  }, [prepJob?.status, prepJob?.id]);
+
+  const handleStartPrepareDaily = async () => {
+    setPrepStarting(true);
+    try {
+      const res = await fetch("/api/prepareDailyContent", {
+        method: "POST",
+        headers: getAiHeaders(),
+        body: JSON.stringify({ uid: currentUser.uid, targetPace }),
+      });
+      if (!res.ok) {
+        notifyError(await describeApiError(res, "今日の分の一括生成を開始できませんでした"));
+        return;
+      }
+      const data: PrepJobResponse = await res.json();
+      applyPrepResponse(data);
+      if (!data.job && data.message) {
+        // 作るものが無い場合。ジョブは作られないので、その理由をそのまま出す。
+        notifyError(data.message);
+      }
+    } catch (err) {
+      notifyError(`今日の分の一括生成を開始できませんでした: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setPrepStarting(false);
+    }
+  };
+
+  const handleCancelPrepareDaily = async () => {
+    try {
+      const res = await fetch("/api/cancelPrepareDailyContent", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ uid: currentUser.uid }),
+      });
+      if (!res.ok) {
+        notifyError(await describeApiError(res, "一括生成の中断に失敗しました"));
+        return;
+      }
+      applyPrepResponse(await res.json());
+    } catch (err) {
+      notifyError(`一括生成の中断に失敗しました: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
   // Track whether the main TimerBar card is scrolled into view, so the
   // FloatingTimer only appears once it would otherwise be off-screen.
   useEffect(() => {
@@ -1604,6 +1693,11 @@ export default function App() {
                 fetchDailyQueue={fetchDailyQueue}
                 loadingQueue={loadingQueue}
                 handleSelectSession={handleSelectSession}
+                prepJob={prepJob}
+                prepBudget={prepBudget}
+                prepStarting={prepStarting}
+                onStartPrepareDaily={handleStartPrepareDaily}
+                onCancelPrepareDaily={handleCancelPrepareDaily}
               />
             </div>
 

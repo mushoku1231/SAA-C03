@@ -13,6 +13,11 @@ coverage/
 # "!/src/data/" negation was a no-op for that reason.
 /data/
 
+# デバッグ構成はマシンごとに違う（Windows は Edge、ChromeOS Crostini は
+# /usr/bin/google-chrome、Node の場所も違う）ため、リポジトリでは共有しない。
+# .vscode/tasks.json は環境に依らないので追跡したままにしてある。
+/.vscode/launch.json
+
 # Cloud Functions build output. This used to be committed, and the checked-in
 # copy had drifted a whole generation behind functions/src -- it still exported
 # generateSessionQueue/generateMilestoneTest, which no longer exist. Because
