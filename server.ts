@@ -56,11 +56,41 @@ import {
 } from "./src/shared/rateLimit";
 // Job shape shared with the client that polls it.
 import { PrepJob, PrepTask } from "./src/shared/prepJob";
+// Site-wide password gate (Node-only, so it lives outside src/).
+import { FailureLimiter, decideAuth } from "./server/basicAuth";
 
 const app = express();
 // Managed hosts (Google AI Studio, Cloud Run, …) inject the port to listen on.
 // Hard-coding 3000 works locally but makes the container unreachable there.
 const PORT = Number(process.env.PORT) || 3000;
+
+// Render などのホストはリバースプロキシ越しに届くので、送信元 IP は
+// X-Forwarded-For の先頭を使う（失敗回数の数え分けに必要）。
+app.set("trust proxy", 1);
+
+// サイト全体（画面と /api の両方）を合言葉で守る。判定は server/basicAuth.ts。
+// 合言葉は環境変数 APP_PASSWORD に入れる。コードにもリポジトリにも書かないこと。
+const APP_PASSWORD = process.env.APP_PASSWORD;
+const IS_PRODUCTION = process.env.NODE_ENV === "production";
+const authFailures = new FailureLimiter();
+app.use((req, res, next) => {
+  const client = req.ip || "unknown";
+  if (authFailures.isLocked(client)) {
+    res.setHeader("Retry-After", "900");
+    return res.status(429).send("Too many failed attempts. Try again later.");
+  }
+  const decision = decideAuth(req.headers.authorization, APP_PASSWORD, IS_PRODUCTION);
+  if (decision === "allow") {
+    if (req.headers.authorization) authFailures.recordSuccess(client);
+    return next();
+  }
+  if (decision === "misconfigured") {
+    return res.status(503).send("APP_PASSWORD is not set. Set it in the host's environment variables.");
+  }
+  if (req.headers.authorization) authFailures.recordFailure(client);
+  res.setHeader("WWW-Authenticate", 'Basic realm="SAA-C03", charset="UTF-8"');
+  return res.status(401).send("Authentication required.");
+});
 
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ limit: "50mb", extended: true }));
@@ -782,20 +812,20 @@ app.get("/api/diagnostics", async (req, res) => {
     runtime: {
       node: process.version,
       platform: `${process.platform}/${process.arch}`,
-      cwd: process.cwd(),
       nodeEnv: process.env.NODE_ENV || "(unset)",
       port: process.env.PORT || "(unset -- server.ts falls back to 3000)",
     },
+    // Only whether each key is set. The key prefix, the names of every
+    // KEY/TOKEN/SECRET variable on the host and the server's file paths used to
+    // be listed here; none of that should leave the server.
     keys: {
       GEMINI_API_KEY: describeKey(process.env.GEMINI_API_KEY),
       OPENROUTER_API_KEY: describeKey(process.env.OPENROUTER_API_KEY),
       OPENROUTER_MODEL: process.env.OPENROUTER_MODEL || "(unset)",
       GOOGLE_API_KEY: describeKey(process.env.GOOGLE_API_KEY),
-      // AI Studio may inject its own; list the names it set so we can see them.
-      envKeysContainingKEY: Object.keys(process.env).filter((k) => /KEY|TOKEN|SECRET/i.test(k)),
+      APP_PASSWORD: process.env.APP_PASSWORD?.trim() ? "set" : "unset",
     },
     storage: {
-      dbFile: DB_FILE,
       exists: fs.existsSync(DB_FILE),
       sizeBytes: fs.existsSync(DB_FILE) ? fs.statSync(DB_FILE).size : 0,
       note: "A managed host has an ephemeral filesystem: this resets on redeploy.",

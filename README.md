@@ -122,6 +122,19 @@ API キー未設定時のダミーは**位置ハッシュであり意味ベク�
 | GET | `/api/aiModels` / POST `/api/saveAiModel` | AIモデル履歴 |
 | POST | `/api/checkAiStatus` | AI キーの疎通確認 |
 
+### 合言葉（サイト全体の保護）
+
+`server.ts` は画面と `/api` のすべてを HTTP Basic 認証で守ります（判定は
+`server/basicAuth.ts`）。合言葉は環境変数 `APP_PASSWORD` で渡し、ユーザ名は何でも
+かまいません。
+
+- 公開するホスト（Render など）では **必ず `APP_PASSWORD` を設定** してください。
+  本番 (`NODE_ENV=production`) で未設定だと、開けっぱなしで動かないよう全リクエストを
+  503 で止めます
+- ローカル開発で未設定なら合言葉なしで動きます
+- 同じ送信元から10回続けて間違えると15分間ロックします
+- 合言葉はコード・リポジトリ・`.env.example` に書かないでください
+
 ### Cloud Functions (`functions/src/index.ts`) — 未デプロイ
 
 `generateKnowledge` / `saveKnowledge` / `searchKnowledge` / `refineKnowledge` /

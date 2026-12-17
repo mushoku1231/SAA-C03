@@ -32,12 +32,14 @@ async function timed(name: string, fn: () => Promise<string>): Promise<ProbeResu
   }
 }
 
-/** Describe a secret without revealing it. */
+/**
+ * Describe a secret without revealing it: only whether it is set.
+ * The length and first characters used to be included, which narrows a key
+ * down for anyone who can read the diagnostics report.
+ */
 export function describeKey(value: string | undefined): string {
   if (!value) return "unset";
-  const v = value.trim();
-  if (!v) return "empty";
-  return `set (len=${v.length}, prefix="${v.slice(0, 6)}…")`;
+  return value.trim() ? "set" : "empty";
 }
 
 /**

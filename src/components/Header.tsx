@@ -3,7 +3,6 @@ import { Zap, ShieldCheck, Download, Upload, Cpu, AlertTriangle, X } from "lucid
 
 export interface UserProfile {
   uid: string;
-  email: string;
   displayName: string;
   photoURL?: string;
   isLoggedIn: boolean;
@@ -112,7 +111,7 @@ export function Header({
           {/* Single-user app: an identity badge, not a switcher. */}
           <div
             className="flex items-center gap-2 bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200"
-            title={`${currentUser.email} / users/${currentUser.uid}`}
+            title={`users/${currentUser.uid}`}
           >
             <div className="w-6 h-6 rounded-full bg-indigo-600 flex items-center justify-center font-bold text-[11px] text-white">
               {currentUser.displayName.charAt(0)}

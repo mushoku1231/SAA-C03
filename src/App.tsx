@@ -80,7 +80,6 @@ import { AiSettingsModal } from "./components/AiSettingsModal";
 
 interface UserProfile {
   uid: string;
-  email: string;
   displayName: string;
   photoURL?: string;
   isLoggedIn: boolean;
@@ -137,7 +136,6 @@ async function describeApiError(res: Response, fallback: string): Promise<string
 
 const CURRENT_USER: UserProfile = {
   uid: "user-saa-main",
-  email: "saa-main@example.com",
   displayName: "SAA合格目指すエンジニア",
   isLoggedIn: true,
 };

@@ -4,7 +4,7 @@ import { DailyQueueData, StudyLog } from "../types";
 
 interface StreakSectionProps {
   dailyQueueData: DailyQueueData | null;
-  currentUser: { uid: string; displayName: string; email: string };
+  currentUser: { uid: string; displayName: string };
   recentStudyLogs: StudyLog[];
 }
 
